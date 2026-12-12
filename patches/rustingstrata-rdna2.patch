@@ -1,5 +1,5 @@
 diff --git a/src/gpu_model.rs b/src/gpu_model.rs
-index bb4f76a..1e0f2b1 100644
+index bb4f76a..60f4aac 100644
 --- a/src/gpu_model.rs
 +++ b/src/gpu_model.rs
 @@ -616,8 +616,20 @@ struct MtpHead {
@@ -23,21 +23,23 @@ index bb4f76a..1e0f2b1 100644
      let low = if partially_resident {
          hits12 < if is_eagle { 7 } else { 11 }
      } else {
-@@ -1656,7 +1668,12 @@ impl<'a> GpuModel<'a> {
+@@ -1656,7 +1668,14 @@ impl<'a> GpuModel<'a> {
                  // leaving rounding slack). `after_pools` counts the ones that are known; the backend also grows some
                  // scratch lazily after the slots (the int8 activation buffer of `q8_x`, which `lazy_scratch` sizes from the chunk
                  // and the widest GEMM input), and the floor refuses it when the slots took free minus margin to the byte.
 -                None => free1.saturating_sub(vram_margin + if floor_on { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 }).saturating_sub(after_pools(&*gpu, m)),
-+                // Always reserve `lazy_scratch` + slack (default 64 MiB, override via `STRATA_WDDM_SLACK_MB`) so Vulkan
-+                // runtime scratch buffers (96 KB..2 MiB) never fail with VK_ERROR_OUT_OF_DEVICE_MEMORY on WDDM.
++                // Always reserve `lazy_scratch` + platform slack (default 64 MiB on Windows WDDM, 0 elsewhere; override via
++                // `STRATA_WDDM_SLACK_MB`) so Vulkan runtime scratch buffers (96 KB..2 MiB) never fail with
++                // VK_ERROR_OUT_OF_DEVICE_MEMORY when the expert cache fills device memory.
 +                None => {
-+                    let slack = std::env::var("STRATA_WDDM_SLACK_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64) << 20;
++                    let default_slack = if cfg!(target_os = "windows") { 64usize } else { 0usize };
++                    let slack = std::env::var("STRATA_WDDM_SLACK_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default_slack) << 20;
 +                    free1.saturating_sub(vram_margin + lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) + slack).saturating_sub(after_pools(&*gpu, m))
 +                }
              };
              Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
          } else { None };
-@@ -2693,13 +2710,95 @@ impl<'a> GpuModel<'a> {
+@@ -2693,13 +2712,95 @@ impl<'a> GpuModel<'a> {
      /// Run up to `TMAX` tokens at positions pos.. in one forward (each weight read once); returns logits per token.
      /// Hidden state t stays in row t of `x` (see `mtp_draft`).
      pub fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
@@ -64,7 +66,7 @@ index bb4f76a..1e0f2b1 100644
 +    /// 3) Zero-clone `verify_flat` + in-place `pick_mut`/`accept_mut` fallback otherwise.
 +    fn verify_spec(&mut self, toks: &[u32], smp: &mut Sampler) -> anyhow::Result<(usize, u32)> {
 +        let m = toks.len() - 1;
-+        if smp.temp <= 0.0 && !smp.greedy_guard_active() {
++        if smp.temp <= 0.0 && smp.limit.is_none() && !smp.greedy_guard_active() {
 +            let (n, next) = self.verify_greedy(toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?;
 +            for &tk in &toks[1..=n] { smp.note(tk as usize); }
 +            smp.note(next as usize);
@@ -134,7 +136,7 @@ index bb4f76a..1e0f2b1 100644
      }
  
      /// `verify` for greedy speculation: `keep` gets the argmax of every row; returns its row n and that row's argmax.
-@@ -4191,7 +4290,7 @@ impl<'a> GpuModel<'a> {
+@@ -4191,7 +4292,7 @@ impl<'a> GpuModel<'a> {
          let k = self.k;
          // No draft head (an image prompt dropped it, see `prefill_image`): plain steps.
          if self.pos + k + 1 > self.ctx || self.tail().mtp.is_none() {
@@ -143,7 +145,7 @@ index bb4f76a..1e0f2b1 100644
              return Ok((vec![t], next, 0));
          }
          let partially_resident = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()));
-@@ -4210,11 +4309,7 @@ impl<'a> GpuModel<'a> {
+@@ -4210,11 +4311,7 @@ impl<'a> GpuModel<'a> {
              let hid = self.row_ptr(row + 1 - nf);
              self.mtp_run(&first, hid, false)?;
              self.tail_mut().mtp.as_mut().unwrap().pos = hp + 1;
@@ -156,7 +158,7 @@ index bb4f76a..1e0f2b1 100644
              return Ok((vec![t], next, 0));
          }
          let is_eagle = h.eagle.is_some();
-@@ -4231,16 +4326,7 @@ impl<'a> GpuModel<'a> {
+@@ -4231,16 +4328,7 @@ impl<'a> GpuModel<'a> {
              toks.push(d);
          }
          let start = self.pos;
@@ -174,7 +176,7 @@ index bb4f76a..1e0f2b1 100644
          self.drafts.0 += k_eff;
          self.drafts.1 += n;
          if n < k_eff { self.rollback(start, n + 1)?; }
-@@ -4303,9 +4389,14 @@ impl<'a> GpuModel<'a> {
+@@ -4303,9 +4391,14 @@ impl<'a> GpuModel<'a> {
              if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
              return Ok((toks, next, rw));
          }
@@ -192,7 +194,7 @@ index bb4f76a..1e0f2b1 100644
          };
          if draft.is_empty() {
              let (toks, next, rw) = self.spec_step(t, row, smp)?;
-@@ -4352,16 +4443,7 @@ impl<'a> GpuModel<'a> {
+@@ -4352,16 +4445,7 @@ impl<'a> GpuModel<'a> {
          toks.push(t);
          toks.extend_from_slice(&draft);
          let start = self.pos;
@@ -210,7 +212,7 @@ index bb4f76a..1e0f2b1 100644
          self.drafts.0 += m;
          self.drafts.1 += n;
          if n < m { self.rollback(start, n + 1)?; }
-@@ -4388,17 +4470,18 @@ impl<'a> GpuModel<'a> {
+@@ -4388,17 +4472,18 @@ impl<'a> GpuModel<'a> {
              self.ngram.as_ref().map_or(self.k, |ng| ng.cfg.draft_max.max(self.k)).min(self.tmax() - 1)
          };
          let room = self.ctx.saturating_sub(self.pos + 1).min(max_draft);
@@ -237,7 +239,7 @@ index bb4f76a..1e0f2b1 100644
              return Ok((vec![t], next));
          }
          let m = draft.len();
-@@ -4406,16 +4489,7 @@ impl<'a> GpuModel<'a> {
+@@ -4406,16 +4491,7 @@ impl<'a> GpuModel<'a> {
          toks.push(t);
          toks.extend_from_slice(&draft);
          let start = self.pos;
@@ -256,31 +258,32 @@ index bb4f76a..1e0f2b1 100644
          self.drafts.1 += n;
          if n < m {
 diff --git a/src/ops.rs b/src/ops.rs
-index 045ca1f..da6cd16 100644
+index 045ca1f..3f63bb4 100644
 --- a/src/ops.rs
 +++ b/src/ops.rs
-@@ -174,6 +174,172 @@ impl Sampler {
+@@ -174,6 +174,175 @@ impl Sampler {
          if in_think { self.think_temp.unwrap_or(base) } else { self.answer_temp.unwrap_or(base) }
      }
  
-+    /// Applies repeat, presence, frequency, and DRY penalties in place (zero logit-vector clone).
++    /// Applies repeat, presence, frequency, DRY, and `limit` penalties in place (zero logit-vector clone).
 +    pub fn apply_penalties_mut(&self, logits: &mut [f32]) {
-+        if self.in_tool { return; }
-+        let dry = self.dry_penalties();
-+        let n = usize::try_from(self.last_n).unwrap_or(usize::MAX);
-+        let rep = self.repeat != 1.0;
-+        let pf = self.presence != 0.0 || self.frequency != 0.0;
-+        if rep || pf {
-+            let mut last = self.hist[self.hist.len().saturating_sub(n)..].to_vec();
-+            last.sort_unstable();
-+            for c in last.chunk_by(|a, b| a == b) {
-+                let Some(x) = logits.get_mut(c[0]) else { continue };
-+                if rep { *x = if *x > 0.0 { *x / self.repeat } else { *x * self.repeat }; }
-+                if pf { *x -= self.presence + self.frequency * c.len() as f32; }
++        if !self.in_tool {
++            let dry = self.dry_penalties();
++            let n = usize::try_from(self.last_n).unwrap_or(usize::MAX);
++            let rep = self.repeat != 1.0;
++            let pf = self.presence != 0.0 || self.frequency != 0.0;
++            if rep || pf {
++                let mut last = self.hist[self.hist.len().saturating_sub(n)..].to_vec();
++                last.sort_unstable();
++                for c in last.chunk_by(|a, b| a == b) {
++                    let Some(x) = logits.get_mut(c[0]) else { continue };
++                    if rep { *x = if *x > 0.0 { *x / self.repeat } else { *x * self.repeat }; }
++                    if pf { *x -= self.presence + self.frequency * c.len() as f32; }
++                }
 +            }
-+        }
-+        for (t, p) in dry {
-+            if let Some(x) = logits.get_mut(t) { *x -= p; }
++            for (t, p) in dry {
++                if let Some(x) = logits.get_mut(t) { *x -= p; }
++            }
 +        }
 +        if let Some(c) = &self.limit { c.apply(logits, self.temp <= 0.0); }
 +    }
@@ -358,18 +361,20 @@ index 045ca1f..da6cd16 100644
 +        self.temp > 0.0
 +            && self.limit.is_none()
 +            && self.top_k > 0
-+            && self.top_k < k_gpu
++            && self.top_k <= k_gpu
 +            && self.repeat == 1.0
 +            && self.presence == 0.0
 +            && self.frequency == 0.0
 +    }
 +
 +    /// Exact `cands` computed from GPU-extracted top-`k_gpu` `(token_id, logit)` pairs.
-+    /// Returns `None` if DRY penalized more tokens than the `k_gpu - top_k` headroom (caller falls back to full logits).
++    /// Returns `None` if DRY penalized more tokens than the `k_gpu - top_k` headroom or a logit is non-finite
++    /// (caller falls back to full logits).
 +    fn cands_from_topk(&self, topk: &[(u32, f32)]) -> Option<Vec<(usize, f32)>> {
 +        if !self.can_use_topk(topk.len()) { return None; }
++        if !topk.iter().all(|&(_, l)| l.is_finite()) { return None; }
 +        let dry = if self.in_tool { Vec::new() } else { self.dry_penalties() };
-+        if self.top_k + dry.len() > topk.len() { return None; }
++        if self.top_k + dry.len() > topk.len() || dry.iter().any(|&(_, p)| !p.is_finite() || p < 0.0) { return None; }
 +        let mut adj: Vec<(usize, f32)> = topk.iter().map(|&(id, mut l)| {
 +            let iu = id as usize;
 +            for &(dt, dp) in &dry {
@@ -432,7 +437,7 @@ index 045ca1f..da6cd16 100644
      /// The logits with the repeat, presence, frequency and DRY penalties applied, or None when there is nothing to change.
      /// Without them a quantized model that samples greedily (or nearly) falls into loops it never leaves.
      fn penalized(&self, logits: &[f32]) -> Option<Vec<f32>> {
-@@ -213,16 +379,19 @@ impl Sampler {
+@@ -213,16 +382,19 @@ impl Sampler {
          let brk = |t: usize| self.dry_breakers.get(t).copied().unwrap_or(false);
          let last = h[n - 1];
          if brk(last) { return vec![]; }
@@ -456,8 +461,78 @@ index 045ca1f..da6cd16 100644
      }
  
      /// Records a token the reply now has (done by `pick` and `accept` for the tokens they return).
+@@ -408,4 +580,69 @@ mod tests {
+             }
+         }
+     }
++
++    #[test]
++    fn topk_sampling_matches_full_vocab() {
++        let n = 4096usize;
++        let k_gpu = 32usize;
++        let mut logits = vec![0f32; n];
++        let mut s = 0x1234_5678_9abc_def0u64;
++        for v in &mut logits {
++            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
++            *v = ((s >> 40) as f32 / (1u64 << 24) as f32) * 16.0 - 8.0;
++        }
++        // Inject deliberate ties near the top.
++        logits[50] = 11.5; logits[12] = 11.5; logits[900] = 11.5;
++        let mut ranked: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
++        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
++        let topk = &ranked[..k_gpu];
++
++        // History with 3 DRY hits on top tokens (20 + 3 <= 32, well inside headroom).
++        let hist = vec![100, 101, 102, 50, 200, 100, 101, 102, 12, 201, 100, 101, 102, 900, 202, 100, 101, 102];
++        for (temp, top_k, top_p, min_p) in [(0.6, 20, 0.95, 0.0), (0.8, 20, 0.9, 0.05), (1.0, 28, 1.0, 0.01)] {
++            let make = || Sampler {
++                temp, top_k, top_p, min_p, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3,
++                hist: hist.clone(), ..Sampler::greedy()
++            };
++            let mut s_full = make();
++            let mut s_mut = make();
++            let mut s_topk = make();
++            let mut l_mut = logits.clone();
++            assert_eq!(s_topk.pick_topk(topk).unwrap(), Some(s_full.pick(&logits).unwrap()));
++            assert_eq!(s_mut.pick_mut(&mut l_mut).unwrap(), s_topk.hist.last().copied().unwrap());
++
++            // Also verify speculative `accept_topk` == `accept` == `accept_mut` on both hit and miss drafts.
++            for draft in [12usize, 50, 999] {
++                let mut a_full = make();
++                let mut a_mut = make();
++                let mut a_topk = make();
++                let mut lm = logits.clone();
++                let want = a_full.accept(&logits, draft).unwrap();
++                assert_eq!(a_topk.accept_topk(topk, draft).unwrap(), Some(want));
++                assert_eq!(a_mut.accept_mut(&mut lm, draft).unwrap(), want);
++            }
++        }
++
++        // Exceeding headroom (`top_k + dry.len() > k_gpu`) must return `Ok(None)` for clean CPU fallback.
++        let mut s_tight = Sampler {
++            temp: 0.6, top_k: 31, top_p: 0.95, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3,
++            hist, ..Sampler::greedy()
++        };
++        assert_eq!(s_tight.pick_topk(topk).unwrap(), None);
++
++        // Non-finite entry must also fall back to full logits (`Ok(None)`).
++        let mut bad_topk = topk.to_vec();
++        bad_topk[0].1 = f32::NAN;
++        let mut s_clean = Sampler { temp: 0.6, top_k: 20, top_p: 0.95, rng: 42, ..Sampler::greedy() };
++        assert_eq!(s_clean.pick_topk(&bad_topk).unwrap(), None);
++
++        // Cycle detector spots an 8-token repeating cycle and triggers `greedy_guard_active`.
++        let mut s_cyc = Sampler { dry_mult: 0.8, dry_allowed: 3, ..Sampler::greedy() };
++        let cyc: Vec<usize> = (10..18).collect();
++        s_cyc.hist.extend_from_slice(&cyc);
++        s_cyc.hist.push(99);
++        s_cyc.hist.extend_from_slice(&cyc);
++        assert_eq!(s_cyc.repeat_cycle_tokens(), vec![99]);
++        assert!(s_cyc.greedy_guard_active());
++    }
+ }
 diff --git a/src/vulkan/mod.rs b/src/vulkan/mod.rs
-index a45adf1..60d852d 100644
+index a45adf1..261eaaf 100644
 --- a/src/vulkan/mod.rs
 +++ b/src/vulkan/mod.rs
 @@ -22,6 +22,7 @@ const SUBMIT_BYTES: usize = 4 << 20;
@@ -507,14 +582,22 @@ index a45adf1..60d852d 100644
      fn l2_norm(&self, x: u64, n: usize, per: usize, stride: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
          self.run("l2_norm", &[], [rows, 1, 1], &[&x, &(n as u32), &(per as u32), &(stride as u32), &eps])
      }
-@@ -1963,5 +1996,36 @@ mod tests {
+@@ -1963,5 +1996,44 @@ mod tests {
          };
          assert_eq!(igpu_heaps(&m), vec![0, 1]);
      }
 +
 +    #[test]
++    fn topk_rows_shared_memory_fits_16kb() {
++        for final_pass in [0u32, 1] {
++            let smem = spv_smem::shared_bytes("topk_rows", &[0, final_pass], 0).unwrap();
++            assert!(smem <= 16384, "topk_rows pass {final_pass} needs {smem} bytes of shared memory");
++        }
++    }
++
++    #[test]
 +    fn vulkan_topk_rows_matches_cpu() {
-+        let vk = Vk::new(0).expect("open Vulkan device 0");
++        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
 +        let n = 248_320usize;
 +        let rows = 4usize;
 +        let k = 32usize;

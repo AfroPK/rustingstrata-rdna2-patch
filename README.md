@@ -16,14 +16,15 @@
 I built this patch while tuning **Qwen4-35B-A3B** at **128K context** on my **RX 6750 XT (12 GB)** after profiling why real sampled coding agents (`temp=0.6`, `reasoning_effort: high`) were losing 15–30% speed compared to greedy benchmarks and why cold requests hit WDDM OOMs. The patch is model-agnostic — it speeds up sampled Vulkan decode and fixes WDDM VRAM allocation for **any** model you run on `RustingStrata`.
 
 > [!NOTE]
-> Looking for the complete **Qwen4-35B-A3B 128K** setup, `llama-swap` config, and ready-to-paste configs for Pi, opencode, Hermes, omp, and Claude Code? See the companion repo: **[AfroPK/rdna2-qwen4-100tps](https://github.com/AfroPK/rdna2-qwen4-100tps)**.
+> - **Upstream PR:** Submitted to [RustingStudio/RustingStrata#397](https://github.com/RustingStudio/RustingStrata/pull/397) (`shaders/topk_rows.spv` is compiled with `glslc --target-env=vulkan1.3 -O` matching upstream `tools/gen_spirv.sh`).
+> - **Full Qwen4 128K guide:** Looking for the complete **Qwen4-35B-A3B 128K** setup, `llama-swap` config, and ready-to-paste configs for Pi, opencode, Hermes, omp, and Claude Code? See the companion repo: **[AfroPK/rdna2-qwen4-100tps](https://github.com/AfroPK/rdna2-qwen4-100tps)**.
 
 <p><img src=".github/assets/section-features.png" alt="02 Features" width="100%"></p>
 
 | | Feature | What it does |
 |---|---|---|
 | ⚡ | **Vulkan 1.3 GPU `topk_rows.spv`** | Extracts top-32 `(token_id, logit)` on GPU using existing scratch (0 extra VRAM), cutting sampled D2H copies from **4–6 MB → 1 KB/step** (`+29.2%` sampled code, `+15–22%` 14K thinking, 100% bit-exact). |
-| 🛡️ | **WDDM VRAM headroom (`STRATA_WDDM_SLACK_MB`)** | Reserves `lazy_scratch + slack` (default 64 MiB; `32` MiB verified 0 OOMs) even when `--vram-margin` is omitted — stops cold `VK_ERROR_OUT_OF_DEVICE_MEMORY` crashes on Windows while fitting **+85 extra GPU experts**. |
+| 🛡️ | **WDDM VRAM headroom (`STRATA_WDDM_SLACK_MB`)** | Reserves `lazy_scratch + slack` (defaults to `64 MiB` on Windows WDDM, `0 MiB` on Linux/macOS; `32` MiB verified 0 OOMs on RX 6750 XT) even when `--vram-margin` is omitted — stops cold `VK_ERROR_OUT_OF_DEVICE_MEMORY` crashes on Windows while fitting **+85 extra GPU experts**. |
 | 🎯 | **Graded partial-MoE MTP (`STRATA_MTP_ADAPT_THRESH`)** | Replaces the binary `11/12` cliff with a smooth `k -> 2 -> 1` curve (e.g. `10,8`) so partial-offload MoEs keep drafting during sampled thinking instead of collapsing to `k=1`. |
 | 🧹 | **Zero-clone fallback & zero-alloc DRY** | In-place `verify_flat` / `pick_mut` / `accept_mut` + zero-alloc `dry_penalties` eliminate 4 MB/step row copies, 1 MB penalty clones, and per-step `HashMap` allocations — plus a DRY + 8-token cycle guard for `--think-temp 0`. |
 
@@ -114,7 +115,7 @@ Measured on **RX 6750 XT 12 GB (`gfx1031`) · Ryzen 7 5700X · 32 GB DDR4-3200 �
 - **Recompiling the shader:** Only needed if you edit [`shaders/topk_rows.comp`](shaders/topk_rows.comp) — run `.\scripts\compile-shader.ps1` with `glslc` or `glslang` (`scoop install glslang`).
 - **A/B verification on your own card:** Set `STRATA_NO_GPU_TOPK=1` to disable GPU `topk_rows` at runtime without rebuilding and measure the exact delta on your GPU.
 - **Other RDNA2 GPUs:** Works on any RX 6000 card (8 GB / 12 GB / 16 GB). On 16 GB cards (RX 6800 / 6900 / 6950 XT), `ExpertCache` auto-scales to ~9,800–10,496 GPU experts.
-- **Upstream & license:** Built on [RustingStudio/RustingStrata](https://github.com/RustingStudio/RustingStrata) (`ca1ec6f`). Patch, shader, and scripts released under the [MIT License](LICENSE).
+- **Upstream & license:** Built on [RustingStudio/RustingStrata](https://github.com/RustingStudio/RustingStrata) (`ca1ec6f`) and submitted upstream in [PR #397](https://github.com/RustingStudio/RustingStrata/pull/397). Patch, shader, and scripts released under the [MIT License](LICENSE).
 
 <p align="center">
   <img src=".github/assets/footer.png" alt="play games · make games" width="100%">

@@ -1,5 +1,4 @@
 #version 460
-#extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 256) in;
 #include "common.glsl"
 // Two-pass exact GPU top-k (k <= 32) over `rows` rows of length `n` (e.g. 248,320 vocab logits).

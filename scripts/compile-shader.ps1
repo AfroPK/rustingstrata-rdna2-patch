@@ -27,7 +27,15 @@ $glslang = Get-Command glslang, glslangValidator -ErrorAction SilentlyContinue |
 if ($glslc) {
   & $glslc.Source --target-env=vulkan1.3 -O "-I$incDir" -o $outSpv $srcComp
 } elseif ($glslang) {
-  & $glslang.Source -V --target-env vulkan1.3 "-I$incDir" -o $outSpv $srcComp
+  $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "topk_rows_glslang.comp")
+  $src = Get-Content -Raw $srcComp
+  $src = $src -replace "(?m)^(#version\s+\d+\r?\n)", "`$1#extension GL_GOOGLE_include_directive : require`n"
+  [System.IO.File]::WriteAllText($tmp, $src, (New-Object System.Text.UTF8Encoding($false)))
+  try {
+    & $glslang.Source -V --target-env vulkan1.3 "-I$incDir" -o $outSpv $tmp
+  } finally {
+    Remove-Item -Force -ErrorAction SilentlyContinue $tmp
+  }
 } else {
   throw "Neither glslc nor glslang found in PATH (install via: scoop install glslang)."
 }
