@@ -43,7 +43,7 @@ On Windows WDDM with AMD Vulkan, `dwm.exe` holds 0.4–2.0 GiB of reclaimable VR
 - Omitting `--vram-margin` caused upstream `ExpertCache::new` to skip subtracting `lazy_scratch`, filling VRAM to 0 MiB free so the first runtime scratch allocation (`96 KB–2 MiB`) failed with `VK_ERROR_OUT_OF_DEVICE_MEMORY`.
 
 ### The Fix
-Always reserve `lazy_scratch(c, chunk) + slack` from `ExpertCache` even when `--vram-margin` is omitted, where `slack` defaults to `64 MiB` and is tunable via **`STRATA_WDDM_SLACK_MB`** (`32` MiB verified 0/N OOMs on RX 6750 XT, fitting **+85 extra GPU experts** vs 128 MiB slack).
+Always reserve `lazy_scratch(c, chunk) + slack` from `ExpertCache` even when `--vram-margin` is omitted, where `slack` defaults to `64 MiB` on Windows (`0 MiB` on Linux/macOS) and is tunable via **`STRATA_WDDM_SLACK_MB`**. On Windows desktops with active compositor/browser/Parsec/Sunshine VRAM usage, **`512` MiB** prevents WDDM from silently evicting ~300 MiB of device-local weights into Non-Local PCIe RAM — measuring **+16–29% faster sampled decode** (`83.2 -> 107.5 tok/s` code, `66.8 -> 75.4 tok/s` 12K `<think>`) even though it fits ~400 fewer GPU experts than `32` MiB!
 
 ---
 
@@ -53,7 +53,7 @@ Always reserve `lazy_scratch(c, chunk) + slack` from `ExpertCache` even when `--
 Upstream `adaptive_draft_len` for partially-resident MoEs (`!fully_resident()`) used a binary cliff: `if hits12 < 11 { 1 } else { k }` (requiring ≥91.7% step-1 hits). On sampled prose and deep thinking (65–85% hits), it slammed `--mtp 3` straight down to `k_eff = 1` on ~80% of steps, capping throughput below `2.0 tok/step`. Meanwhile disabling adaptation (`STRATA_MTP_ADAPT=0`) hurt speed (`71 -> 45 tok/s`) because verifying 6 rows on hard tokens multiplies CPU expert misses.
 
 ### The Fix
-`STRATA_MTP_ADAPT_THRESH=hi,mid` (e.g. **`10,8`**) adds a graded middle step:
+`STRATA_MTP_ADAPT_THRESH=hi,mid` (recommended **`7,5`** when paired with `topk_rows.spv`) adds a graded middle step:
 - `hits12 >= hi` → `k` (e.g. `3`)
 - `hits12 >= mid` → `k.min(2)` (`2`)
 - `hits12 < mid` → `1`
@@ -75,8 +75,8 @@ Default remains upstream `(11, 11)` unless `STRATA_MTP_ADAPT_THRESH` is set.
 | Variable | Value on RX 6750 XT | Added by This Patch? | Effect |
 |---|---|---|---|
 | `STRATA_NO_GPU_TOPK` | *(unset = ON; `1` = OFF)* | **Yes** | A/B toggle for Vulkan GPU `topk_rows.spv` (on by default when `can_use_topk(32)` holds) |
-| `STRATA_WDDM_SLACK_MB` | `32` *(default `64`)* | **Yes** | MiB reserved above `lazy_scratch` when `--vram-margin` is omitted (`32` fits +85 more GPU experts, 0 OOMs) |
-| `STRATA_MTP_ADAPT_THRESH` | `10,8` *(default `11,11`)* | **Yes** | Graded partial-MoE MTP depth (`>=10 -> k`, `>=8 -> 2`, `<8 -> 1`) |
+| `STRATA_WDDM_SLACK_MB` | `512` *(default `64` Win / `0` Linux)* | **Yes** | MiB reserved above `lazy_scratch` when `--vram-margin` is omitted (`512` prevents silent WDDM PCIe VRAM spill on Windows) |
+| `STRATA_MTP_ADAPT_THRESH` | `7,5` *(default `11,11`)* | **Yes** | Graded partial-MoE MTP depth (`>=7 -> k`, `>=5 -> 2`, `<5 -> 1`) |
 | `STRATA_VK_DP4` | `0` | Upstream | **+28% decode** on RDNA2 (float GEMM beats int8 DP4a on `gfx1031`) |
 | `STRATA_KV_HOST` | `all` | Upstream | Moves sparse/hybrid KV cache to host GTT RAM (+650 GPU experts; **sparse/hybrid models only**) |
 | `STRATA_VK_NO_COOP` | `1` | Upstream | Disables slower cooperative-matrix fallback on RDNA2 |

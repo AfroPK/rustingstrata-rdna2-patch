@@ -24,8 +24,8 @@ I built this patch while tuning **Qwen4-35B-A3B** at **128K context** on my **RX
 | | Feature | What it does |
 |---|---|---|
 | ⚡ | **Vulkan 1.3 GPU `topk_rows.spv`** | Extracts top-32 `(token_id, logit)` on GPU using existing scratch (0 extra VRAM), cutting sampled D2H copies from **4–6 MB → 1 KB/step** (`+29.2%` sampled code, `+15–22%` 14K thinking, 100% bit-exact). |
-| 🛡️ | **WDDM VRAM headroom (`STRATA_WDDM_SLACK_MB`)** | Reserves `lazy_scratch + slack` (defaults to `64 MiB` on Windows WDDM, `0 MiB` on Linux/macOS; `32` MiB verified 0 OOMs on RX 6750 XT) even when `--vram-margin` is omitted — stops cold `VK_ERROR_OUT_OF_DEVICE_MEMORY` crashes on Windows while fitting **+85 extra GPU experts**. |
-| 🎯 | **Graded partial-MoE MTP (`STRATA_MTP_ADAPT_THRESH`)** | Replaces the binary `11/12` cliff with a smooth `k -> 2 -> 1` curve (e.g. `10,8`) so partial-offload MoEs keep drafting during sampled thinking instead of collapsing to `k=1`. |
+| 🛡️ | **WDDM VRAM headroom (`STRATA_WDDM_SLACK_MB`)** | Reserves `lazy_scratch + slack` (defaults to `64 MiB` on Windows WDDM, `0 MiB` on Linux/macOS; **`512` MiB** recommended on Windows desktop/remote streaming for **0 MiB silent WDDM PCIe spill**, `+16–29%` over tight `32` MiB packing!) even when `--vram-margin` is omitted. |
+| 🎯 | **Graded partial-MoE MTP (`STRATA_MTP_ADAPT_THRESH`)** | Replaces the binary `11/12` cliff with a smooth `k -> 2 -> 1` curve (**`7,5`** recommended with `topk_rows.spv`) so partial-offload MoEs keep drafting during `<think>` prose (`75+ tok/s` even at ~52% accept) instead of collapsing to `k=1`. |
 | 🧹 | **Zero-clone fallback & zero-alloc DRY** | In-place `verify_flat` / `pick_mut` / `accept_mut` + zero-alloc `dry_penalties` eliminate 4 MB/step row copies, 1 MB penalty clones, and per-step `HashMap` allocations — plus a DRY + 8-token cycle guard for `--think-temp 0`. |
 
 <p><img src=".github/assets/section-setup.png" alt="03 Setup" width="100%"></p>
@@ -69,8 +69,8 @@ $env:STRATA_VK_NO_COND       = "1"     # Skip 40x/layer conditional rendering st
 $env:STRATA_VK_PRIORITY      = "high"  # High Vulkan compute queue priority
 $env:STRATA_NO_PAGEOUT       = "1"     # Keep host expert pages from OS working-set trim
 $env:STRATA_MOE_PREFETCH     = "1"     # MoE only: prefetch into RDNA2 96 MB Infinity Cache
-$env:STRATA_WDDM_SLACK_MB    = "32"    # Patch: tight WDDM slack (+85 extra GPU experts, 0 OOMs)
-$env:STRATA_MTP_ADAPT_THRESH = "10,8"  # Patch: graded partial-MoE MTP depth (3 -> 2 -> 1)
+$env:STRATA_WDDM_SLACK_MB    = "512"   # Patch: zero WDDM PCIe VRAM spill under desktop/Parsec/Sunshine (+16-29% vs 32)
+$env:STRATA_MTP_ADAPT_THRESH = "7,5"   # Patch: graded partial-MoE MTP depth (>=7 -> 3, >=5 -> 2, <5 -> 1)
 # Sparse / hybrid-recurrent models ONLY (e.g. Qwen4 — omit on dense full-attention models!):
 $env:STRATA_KV_HOST          = "all"
 $env:STRATA_HA_NO_STAGE      = "1"     # Optional: +66 GPU experts, slightly slower 114K prefill
@@ -82,7 +82,7 @@ Use `--presence-penalty 0.0 --dry-multiplier 0.8 --dry-allowed-length 3` with `-
 
 1. **Before this patch:** On Vulkan, `temp > 0` downloaded the entire `(k_eff + 1) × vocab × 4 B` logit matrix over PCIe (4–6 MB/step on a 248K vocab), cloned it into per-row `Vec<f32>`s, and scanned all 248K floats on CPU up to 4× per step.
 2. **After this patch:** `topk_rows.spv` runs a 2-pass compute reduction inside the existing `XQ` scratch buffer (32 workgroups → 1 final workgroup, 8 KB LDS, exact refill for adversarial single-thread collisions) and transfers only `rows × 32 × 8 B` (**1 KB** for 4 verify rows).
-3. **Exact math guarantee:** Whenever `top_k + dry.len() <= 32` (`repeat == 1`, `presence == 0`, `frequency == 0`, no grammar), applying DRY, `top_k`, `top_p`, and `min_p` over the GPU top-32 produces the **exact same distribution** as scanning all 248,320 logits. If a step ever exceeds the `32 - top_k` headroom, it transparently falls back to reading that single row from GPU memory.
+3. **Exact math guarantee:** Whenever `top_k + hits_in_topk <= 32` (`repeat == 1`, `presence == 0`, `frequency == 0`, no grammar — counting **only** DRY-penalized tokens that actually appear inside the top-32, so even 20+ DRY hits on long 15K–32K outputs stay on GPU!), applying DRY, `top_k`, `top_p`, and `min_p` over the GPU top-32 produces the **exact same distribution** as scanning all 248,320 logits. If a step ever exceeds the `32 - top_k` headroom, it transparently falls back to reading that single row from GPU memory.
 
 Full architecture notes, math proof, and every env var are documented in [`docs/TECHNICAL.md`](docs/TECHNICAL.md).
 
