@@ -17,7 +17,7 @@ I built this patch while tuning **Qwen4-35B-A3B** at **128K context** on my **RX
 
 > [!NOTE]
 > - **Upstream PR:** Submitted to [RustingStudio/RustingStrata#397](https://github.com/RustingStudio/RustingStrata/pull/397) (`shaders/topk_rows.spv` is compiled with `glslc --target-env=vulkan1.3 -O` matching upstream `tools/gen_spirv.sh`).
-> - **Full Qwen4 128K guide:** Looking for the complete **Qwen4-35B-A3B 128K** setup, `llama-swap` config, and ready-to-paste configs for Pi, opencode, Hermes, omp, and Claude Code? See the companion repo: **[AfroPK/rdna2-qwen4-100tps](https://github.com/AfroPK/rdna2-qwen4-100tps)**.
+> - **Full Qwen4 128K guide:** Looking for the complete **Qwen4-35B-A3B 128K** setup, `llama-swap` config, and ready-to-paste configs for Pi, opencode, Hermes, omp, and Claude Code? See the companion repo: **[AfroPK/rdna2-qwen4](https://github.com/AfroPK/rdna2-qwen4)**.
 
 <p><img src=".github/assets/section-features.png" alt="02 Features" width="100%"></p>
 
@@ -111,7 +111,7 @@ Measured on **RX 6750 XT 12 GB (`gfx1031`) · Ryzen 7 5700X · 32 GB DDR4-3200 �
 
 <p><img src=".github/assets/section-notes.png" alt="06 Notes" width="100%"></p>
 
-- **Companion repo (full Qwen4 128K guide, `llama-swap`, and 5 harness configs):** **[AfroPK/rdna2-qwen4-100tps](https://github.com/AfroPK/rdna2-qwen4-100tps)**.
+- **Companion repo (full Qwen4 128K guide, `llama-swap`, and 5 harness configs):** **[AfroPK/rdna2-qwen4](https://github.com/AfroPK/rdna2-qwen4)**.
 - **Recompiling the shader:** Only needed if you edit [`shaders/topk_rows.comp`](shaders/topk_rows.comp) — run `.\scripts\compile-shader.ps1` with `glslc` or `glslang` (`scoop install glslang`).
 - **A/B verification on your own card:** Set `STRATA_NO_GPU_TOPK=1` to disable GPU `topk_rows` at runtime without rebuilding and measure the exact delta on your GPU.
 - **Other RDNA2 GPUs:** Works on any RX 6000 card (8 GB / 12 GB / 16 GB). On 16 GB cards (RX 6800 / 6900 / 6950 XT), `ExpertCache` auto-scales to ~9,800–10,496 GPU experts.

@@ -2,7 +2,7 @@
 
 Every change in [`patches/rustingstrata-rdna2.patch`](../patches/rustingstrata-rdna2.patch) + [`shaders/topk_rows.comp`](../shaders/topk_rows.comp) was built from seed-locked (`seed=42`) profiling on an **AMD Radeon RX 6750 XT 12 GB (`gfx1031`, RDNA2)** running **Qwen4-35B-A3B (`ISTA GSQ-RCO IQ3_XXS`)** at **128K (`131,072`) context** on Windows 11.
 
-For the complete Qwen4-35B-A3B 128K setup, `llama-swap` config, and 5-harness wiring (Pi, opencode, Hermes, omp, Claude Code), see the companion repo: **[AfroPK/rdna2-qwen4-100tps](https://github.com/AfroPK/rdna2-qwen4-100tps)**.
+For the complete Qwen4-35B-A3B 128K setup, `llama-swap` config, and 5-harness wiring (Pi, opencode, Hermes, omp, Claude Code), see the companion repo: **[AfroPK/rdna2-qwen4](https://github.com/AfroPK/rdna2-qwen4)**.
 
 ---
 
