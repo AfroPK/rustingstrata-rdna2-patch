@@ -1,0 +1,7 @@
+# Build & temp outputs
+target/
+*.log
+*.bak*
+.env
+.DS_Store
+Thumbs.db
