@@ -24,6 +24,8 @@ I built this patch while tuning **Qwen4-35B-A3B** at **128K context** on my **RX
 | | Feature | What it does |
 |---|---|---|
 | ⚡ | **Vulkan 1.3 GPU `topk_rows.spv`** | Extracts top-32 `(token_id, logit)` on GPU using existing scratch (0 extra VRAM), cutting sampled D2H copies from **4–6 MB → 1 KB/step** (`+29.2%` sampled code, `+15–22%` 14K thinking, 100% bit-exact). |
+| 🧩 | **Multi-token `moe_combine.spv` wave-sync fix** | Fixes a critical AMD Adrenalin Vulkan race where Waves 1–7 in `moe_combine.comp` (`nt > 1`, i.e., `--mtp > 0` or `--spec-type`) read stale CPU mailbox BAR words after a workgroup barrier — restoring **100% bit-exact `--mtp 3 == --mtp 0` deterministic parity**, eliminating cold garbled/doubled tokens, and lifting cold MTP acceptance **48.0% → 68.4%** (+20.4 pts). |
+| 🛠️ | **Hardened XML tool-call parser (`src/chat.rs`)** | Recovers bare schema parameter tags (`<op>...</parameter>`) and stray parameter-name whitespace, and holds back the opening `{` SSE delta until a valid parameter or `</function>` arrives so malformed calls never leak a dangling `Raw JSON: {`. |
 | 🛡️ | **WDDM VRAM headroom (`STRATA_WDDM_SLACK_MB`)** | Reserves `lazy_scratch + slack` (defaults to `64 MiB` on Windows WDDM, `0 MiB` on Linux/macOS; **`512` MiB** recommended on Windows desktop/remote streaming for **0 MiB silent WDDM PCIe spill**, `+16–29%` over tight `32` MiB packing!) even when `--vram-margin` is omitted. |
 | 🎯 | **Graded partial-MoE MTP (`STRATA_MTP_ADAPT_THRESH`)** | Replaces the binary `11/12` cliff with a smooth `k -> 2 -> 1` curve (**`7,5`** recommended with `topk_rows.spv`) so partial-offload MoEs keep drafting during `<think>` prose (`75+ tok/s` even at ~52% accept) instead of collapsing to `k=1`. |
 | 🧹 | **Zero-clone fallback & zero-alloc DRY** | In-place `verify_flat` / `pick_mut` / `accept_mut` + zero-alloc `dry_penalties` eliminate 4 MB/step row copies, 1 MB penalty clones, and per-step `HashMap` allocations — plus a DRY + 8-token cycle guard for `--think-temp 0`. |
@@ -54,9 +56,9 @@ cd rustingstrata-rdna2-patch
 
 ### Apply manually to an existing `RustingStrata` checkout
 
-1. Copy [`shaders/topk_rows.comp`](shaders/topk_rows.comp) → `src/vulkan/shaders/topk_rows.comp` and [`shaders/topk_rows.spv`](shaders/topk_rows.spv) → `src/vulkan/spv/topk_rows.spv`.
+1. Copy [`shaders/topk_rows.comp`](shaders/topk_rows.comp) → `src/vulkan/shaders/topk_rows.comp`, plus the precompiled SPIR-V binaries [`shaders/topk_rows.spv`](shaders/topk_rows.spv), [`shaders/moe_combine.spv`](shaders/moe_combine.spv), and [`shaders/moe_route.spv`](shaders/moe_route.spv) → `src/vulkan/spv/`.
 2. Apply the patch: `git apply /path/to/patches/rustingstrata-rdna2.patch`.
-3. Verify GPU bit-exactness on your own card: `cargo test --lib vulkan_topk_rows_matches_cpu -- --nocapture`.
+3. Verify parser, SPIR-V, and GPU bit-exactness on your own card: `cargo test --lib chat && cargo test --lib spv_smem && cargo test --lib vulkan_topk_rows_matches_cpu -- --nocapture`.
 4. Build natively: `RUSTFLAGS="-C target-cpu=native" cargo build --release`.
 
 ### Recommended RDNA2 environment variables
@@ -76,7 +78,7 @@ $env:STRATA_KV_HOST          = "all"
 $env:STRATA_HA_NO_STAGE      = "1"     # Optional: +66 GPU experts, slightly slower 114K prefill
 ```
 
-Use `--presence-penalty 0.0 --dry-multiplier 0.8 --dry-allowed-length 3` with `--top-k 20` (or any `top_k <= 24`) so GPU `topk_rows.spv` stays active on every sampled step with zero loops.
+Use `--temp 0.6 --answer-temp 0.25 --presence-penalty 0.0 --dry-multiplier 0.8 --dry-allowed-length 3` with `--top-k 20` (or any `top_k <= 24`) so GPU `topk_rows.spv` stays active on every sampled step with crisp JSON/XML tool calls and zero loops.
 
 <p><img src=".github/assets/section-how-it-works.png" alt="04 How it works" width="100%"></p>
 

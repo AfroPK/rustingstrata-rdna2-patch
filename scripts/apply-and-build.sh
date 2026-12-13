@@ -10,6 +10,8 @@ REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 PATCH_FILE="$REPO_ROOT/patches/rustingstrata-rdna2.patch"
 TOPK_COMP="$REPO_ROOT/shaders/topk_rows.comp"
 TOPK_SPV="$REPO_ROOT/shaders/topk_rows.spv"
+COMBINE_SPV="$REPO_ROOT/shaders/moe_combine.spv"
+ROUTE_SPV="$REPO_ROOT/shaders/moe_route.spv"
 
 for tool in git cargo rustc; do
   command -v "$tool" >/dev/null 2>&1 || { echo "Missing required tool: $tool" >&2; exit 1; }
@@ -27,9 +29,11 @@ cd "$INSTALL_DIR"
 echo "[2/5] Checking out verified commit $COMMIT..."
 git checkout --detach "$COMMIT"
 
-echo "[3/5] Installing shaders/topk_rows.{comp,spv} and applying patches/rustingstrata-rdna2.patch..."
-cp -f "$TOPK_COMP" "$INSTALL_DIR/src/vulkan/shaders/topk_rows.comp"
-cp -f "$TOPK_SPV"  "$INSTALL_DIR/src/vulkan/spv/topk_rows.spv"
+echo "[3/5] Installing Vulkan shaders (topk_rows, moe_combine, moe_route) and applying patches/rustingstrata-rdna2.patch..."
+cp -f "$TOPK_COMP"   "$INSTALL_DIR/src/vulkan/shaders/topk_rows.comp"
+cp -f "$TOPK_SPV"    "$INSTALL_DIR/src/vulkan/spv/topk_rows.spv"
+cp -f "$COMBINE_SPV" "$INSTALL_DIR/src/vulkan/spv/moe_combine.spv"
+cp -f "$ROUTE_SPV"   "$INSTALL_DIR/src/vulkan/spv/moe_route.spv"
 
 if git apply --check "$PATCH_FILE" 2>/dev/null; then
   git apply "$PATCH_FILE"
@@ -44,7 +48,9 @@ fi
 export RUSTFLAGS="-C target-cpu=native"
 
 if [ "${SKIP_TEST:-0}" != "1" ]; then
-  echo "[4/5] Running live Vulkan GPU bit-exactness test (vulkan_topk_rows_matches_cpu)..."
+  echo "[4/5] Running unit & live Vulkan GPU tests (chat, spv_smem, vulkan_topk_rows_matches_cpu)..."
+  cargo test --lib chat
+  cargo test --lib spv_smem
   cargo test --lib vulkan_topk_rows_matches_cpu -- --nocapture
 fi
 

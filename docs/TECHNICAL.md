@@ -27,9 +27,9 @@ The GPU top-32 fast path activates when:
 - `temp > 0.0`, `limit.is_none()` (no grammar / logit bias)
 - `top_k > 0 && top_k < 32` (Qwen4 uses `top_k = 20`)
 - `repeat == 1.0 && presence == 0.0 && frequency == 0.0` (uses DRY anti-loop instead of per-token presence penalty)
-- Dynamic check per row: `top_k + dry.len() <= 32`
+- Dynamic check per row: `top_k + hits_in_topk <= 32` (counting only DRY-penalized tokens actually present in `topk[0..32]`, so even 20+ DRY hits on 15K–32K outputs stay on GPU).
 
-Because DRY only **subtracts** from logits and every token outside the unpenalized top-32 has logit `<= rank_32`, even if all `dry.len()` penalized tokens were inside the top-32 and dropped below rank 32, there remain at least `32 - dry.len() >= top_k` unpenalized tokens inside the top-32 that are strictly `>=` every token at rank 33..248,320. Therefore, computing `top_k`, `top_p`, `min_p`, and DRY over the GPU top-32 yields the **exact same distribution** as scanning all 248,320 floats. If `dry.len() > 32 - top_k` or any non-finite value occurs, `verify_spec` transparently falls back to reading that single row from `t.logits`.
+Because DRY only **subtracts** from logits and every token outside the unpenalized top-32 has logit `<= rank_32`, even if all `hits_in_topk` penalized tokens inside the top-32 drop below rank 32, there remain at least `32 - hits_in_topk >= top_k` unpenalized tokens inside the top-32 that are strictly `>=` every token at rank 33..248,320. Therefore, computing `top_k`, `top_p`, `min_p`, and DRY over the GPU top-32 yields the **exact same distribution** as scanning all 248,320 floats. If `hits_in_topk > 32 - top_k` or any non-finite value occurs, `verify_spec` transparently falls back to reading that single row from `t.logits`.
 
 Hardware unit test `vulkan::tests::vulkan_topk_rows_matches_cpu` verifies 4 × 248,320 floats on live Vulkan hardware, including deliberate ties and an adversarial row where 14 top values all map to thread 0 (`i = 256 * 32 * m`).
 
@@ -66,7 +66,36 @@ Default remains upstream `(11, 11)` unless `STRATA_MTP_ADAPT_THRESH` is set.
 
 - **`verify_flat` + `pick_mut` / `accept_mut`:** Eliminates the 4 MB/step `chunks().to_vec()` copy and 1 MB/step `logits.to_vec()` penalty clone on any fallback step (e.g., when `presence > 0` or `top_k == 0`).
 - **Zero-alloc `dry_penalties`:** Filters `len >= min_len` before inserting into `HashMap`, preventing a heap allocation on the ~95% of tokens that have no `>= dry_allowed` repeat.
-- **DRY + 8-token cycle guard on `temp <= 0`:** Updates `smp.hist` even during `verify_greedy`, and breaks both inline DRY repeats and breaker-crossing 8-token multi-line loops if a user explicitly uses `--think-temp 0`. (For everyday agent use, we still recommend pure sampled `--temp 0.6 --dry-multiplier 0.8 --dry-allowed-length 3` with GPU `topk_rows.spv` — fast *and* zero greedy overthinking.)
+- **DRY + 8-token cycle guard on `temp <= 0`:** Updates `smp.hist` even during `verify_greedy`, and breaks both inline DRY repeats and breaker-crossing 8-token multi-line loops if a user explicitly uses `--think-temp 0`. (For everyday agent use, we still recommend pure sampled `--temp 0.6 --answer-temp 0.25 --dry-multiplier 0.8 --dry-allowed-length 3` with GPU `topk_rows.spv` — fast, crisp tool calls, and zero greedy overthinking.)
+
+---
+
+## 5. Multi-Token `moe_combine.spv` Wave-Sync Fix (`src/vulkan/shaders/moe_combine.comp`, `moe_route.comp`)
+
+### The Problem
+On Windows AMD Adrenalin Vulkan (`26.11.2`, RX 6750 XT RDNA2 wave32), **any multi-token (`nt > 1`) decode step** (`--mtp > 0` or `--spec-type`) when CPU experts missed VRAM produced non-deterministic garbled/doubled tokens (`"3-b bullet"`, `"Let's me"`, `"<tool_call><tool_call>"`, malformed XML parameter tags), while single-token `--mtp 0` (`nt == 1`) was 100% clean.
+
+Root cause isolated via 6-way bisect (forcing `--mtp 0` through `moe_combine.comp` reproduced the corruption immediately):
+- For `t == 1`, `moe_down_combine.comp` uses `rpw = (2048 / cols).clamp(1, 8)` (`rpw = 4` on Qwen4), so only threads `0..3` — all inside **Wave 0**, the exact wave that ran `mb_wait()` — ever read the CPU mailbox result `p.mb.v`.
+- For `t > 1`, `moe_combine.comp` reads `p.mb.v` across **all 8 waves (`gl_LocalInvocationID.x = 0..255`)**. Upstream `moe_combine.comp:25` both omitted `gl_StorageSemanticsShared` on its `controlBarrier` (leaving `shared bool miss, ok` unsynchronized under `#pragma use_vulkan_memory_model`) **and** relied on a cross-wave `controlBarrier` without `gl_SemanticsMakeVisible` for Waves 1–7 to see the CPU's BAR writes after Wave 0's `mb_wait()`. On AMD's proprietary shader compiler (`26.11.2`), Waves 1–7 still read stale BAR mailbox words past Wave 0 whenever `CpuWorker` was racing the GPU.
+
+### The Fix
+1. **`moe_combine.comp`:** Remove `shared bool miss, ok` and have each physical subgroup's lane 0 (`gl_SubgroupInvocationID == 0`) execute `mb_wait()` directly, broadcast `ok`/`miss` to the wave via `subgroupShuffle`, and issue `controlBarrier(gl_ScopeSubgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeVisible)`. Zero shared memory, zero cross-wave stall, and zero cost when all experts hit VRAM (`!any` short-circuits `mb_wait`).
+2. **`moe_route.comp`:** Add `| gl_SemanticsMakeAvailable` to the pre-release `controlBarrier` so Waves 1–7's mailbox writes are formally made available to `gl_ScopeDevice` before Wave 0 raises `REQ`.
+
+### Measured Result (`--fixed-experts --temp 0.0`, RX 6750 XT)
+- `MTP0_FORCE_COMBINE == MTP0_REF`: **100% bit-exact match**
+- `MTP3_A == MTP3_B == MTP0_REF`: **100% deterministic bit-exact match**
+- Cold MTP draft acceptance jumped **48.0% → 68.4%** (+20.4 pts)
+- Live 128K streaming tool calls: **3/3 cold reloads + all warm calls valid JSON**, **105.8 tok/s** warm code decode, **0.0 MiB** WDDM PCIe spill (`NonLocal = 856.5 MiB`).
+
+---
+
+## 6. XML Tool-Call Parser & Streaming Hardening (`src/chat.rs`)
+
+- **`xml_param_open` / `xml_param_close`:** Accepts both standard `<parameter=key>...</parameter>` and bare schema-declared `<key>...</key>` (or `</parameter>`), trimming stray whitespace around parameter names.
+- **`xml_partial`:** Holds back the opening `{` streaming SSE delta until at least one valid parameter or `</function>` arrives, preventing a malformed call from leaking a dangling `Raw JSON: {` tool-call argument to clients like `omp`.
+- Verified with unit test `chat::think_tests::xml_call_recovers_bare_schema_param_tag_and_avoids_dangling_brace` (45/45 `chat` tests pass).
 
 ---
 

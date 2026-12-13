@@ -1,3 +1,131 @@
+diff --git a/src/chat.rs b/src/chat.rs
+index 60f29f8..98192a1 100644
+--- a/src/chat.rs
++++ b/src/chat.rs
+@@ -963,6 +963,38 @@ fn parse_json_calls(text: &str, allow_trailing: bool) -> Option<(String, Vec<(St
+     })
+ }
+ 
++/// Opening tag of an XML tool parameter: standard `<parameter=key>`, or tolerant `<key>` when `key` is a declared
++/// property in the tool's schema (recovers 1-token quant slips like `<op>\ninit\n</parameter>`).
++fn xml_param_open<'a>(r: &'a str, props: &Json) -> Option<(&'a str, &'a str)> {
++    if let Some(rest) = r.strip_prefix("<parameter=") {
++        let (k, after) = rest.split_once('>')?;
++        let k = k.trim();
++        return (!k.is_empty()).then_some((k, after));
++    }
++    if let Some(rest) = r.strip_prefix('<')
++        && !rest.starts_with('/')
++        && let Some((raw, after)) = rest.split_once('>')
++    {
++        let tag = raw.trim();
++        if !tag.is_empty()
++            && !tag.contains(|c: char| c.is_whitespace() || c == '<' || c == '=')
++            && !matches!(props.get(tag), Json::Null)
++        {
++            return Some((tag, after));
++        }
++    }
++    None
++}
++
++/// Closing tag of an XML tool parameter: standard `</parameter>`, or matching `</key>`.
++fn xml_param_close<'a>(x: &'a str, key: &str) -> Option<(&'a str, &'a str)> {
++    if let Some(pair) = x.split_once("</parameter>") {
++        return Some(pair);
++    }
++    let alt = format!("</{key}>");
++    x.split_once(&alt)
++}
++
+ /// `<function=name>` with `<parameter=key>\nvalue\n</parameter>` items. A value is a string when the tool's schema
+ /// says so, else JSON if it parses as JSON, else a string.
+ fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
+@@ -976,8 +1008,8 @@ fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
+             if !x.trim().is_empty() { return None; }
+             break;
+         }
+-        let (k, x) = r.strip_prefix("<parameter=")?.split_once('>')?;
+-        let (v, x) = x.split_once("</parameter>")?;
++        let (k, x) = xml_param_open(r, props)?;
++        let (v, x) = xml_param_close(x, k)?;
+         r = x;
+         args.push((k.to_string(), xml_value(v, props.get(k))));
+     }
+@@ -998,9 +1030,11 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
+     let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name))?.get("parameters").get("properties");
+     let key = |k: &str| serde_json::to_string(k).unwrap();
+     let mut s = String::from("{");
+-    while let Some((k, x)) = r.trim_start().strip_prefix("<parameter=").and_then(|x| x.split_once('>')) {
++    let mut saw_param = false;
++    while let Some((k, x)) = xml_param_open(r.trim_start(), props) {
++        saw_param = true;
+         let sep = if s.len() > 1 { ", " } else { "" };
+-        if let Some((v, x)) = x.split_once("</parameter>") {
++        if let Some((v, x)) = xml_param_close(x, k) {
+             s += &format!("{sep}{}: {}", key(k), xml_value(v, props.get(k)).dump());
+             r = x;
+             continue;
+@@ -1008,8 +1042,10 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
+         if props.get(k).get("type").as_str() == Some("string") {
+             // Hold back a tail that could still be the closing tag, with or without its preceding newline.
+             let v = x.strip_prefix('\n').unwrap_or(x);
++            let alt_n = format!("\n</{k}>");
++            let alt = format!("</{k}>");
+             let mut hold = 0;
+-            for end in ["\n</parameter>", "</parameter>"] {
++            for end in ["\n</parameter>", "</parameter>", alt_n.as_str(), alt.as_str()] {
+                 if let Some(n) = (1..=end.len().min(v.len())).rev().find(|&n| v.ends_with(&end[..n])) {
+                     hold = hold.max(n);
+                 }
+@@ -1019,6 +1055,11 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
+         }
+         break;
+     }
++    // Hold back the opening `{` until a valid parameter or `</function>` is seen so a malformed call
++    // never leaks a dangling `Raw JSON: {` tool-call delta to the client.
++    if !saw_param && !r.trim_start().starts_with("</function>") {
++        return None;
++    }
+     Some((name.to_string(), s))
+ }
+ 
+@@ -1159,6 +1200,35 @@ mod think_tests {
+         assert_eq!(Template::Xml.partial_calls(text, &tools), done);
+         assert!(Template::Xml.partial_calls("<tool_call>\n<function=other>\n<parameter=a>\nx", &tools).is_empty());
+     }
++
++    #[test]
++    fn xml_call_recovers_bare_schema_param_tag_and_avoids_dangling_brace() {
++        let tools: Vec<Json> = serde_json::from_str(r#"[{"type":"function","function":{"name":"todo","parameters":{"properties":
++            {"op":{"type":"string"},"intent":{"type":"string"},"list":{"type":"array"}}}}}]"#).unwrap();
++        // Model dropped `parameter=` on `<op>` and used `</parameter>` closing tag.
++        let text = "<tool_call>\n<function=todo>\n<op>\ninit\n</parameter>\n<parameter=list>\n[{\"phase\":\"Build\"}]\n</parameter>\n</function>\n</tool_call>";
++        let (_, done) = Template::Xml.parse_calls(text, &tools).unwrap();
++        assert_eq!(done.len(), 1);
++        assert_eq!(done[0].0, "todo");
++        let args: Json = serde_json::from_str(&done[0].1).unwrap();
++        assert_eq!(args.get("op").as_str(), Some("init"));
++        assert!(!matches!(args.get("list"), Json::Null));
++        for (p, _) in text.char_indices() {
++            for (k, (f, a)) in Template::Xml.partial_calls(&text[..p], &tools).iter().enumerate() {
++                assert_eq!(f, &done[k].0);
++                assert!(done[k].1.starts_with(a.as_str()), "at {p}: {a:?} vs {:?}", done[k].1);
++            }
++        }
++        // Leading/trailing whitespace around parameter names also normalizes cleanly.
++        let ws = "<tool_call>\n<function=todo>\n<parameter=\nop>\ninit\n</parameter>\n</function>\n</tool_call>";
++        assert_eq!(Template::Xml.parse_calls(ws, &tools).unwrap().1, vec![("todo".into(), r#"{"op": "init"}"#.into())]);
++        // Unknown malformed tag must NOT leak a dangling `{` streaming tool_call delta.
++        assert!(Template::Xml.partial_calls("<tool_call>\n<function=todo>\n<bogus>\nfoo\n</parameter>", &tools).is_empty());
++        // Zero-arg call still works cleanly once `</function>` arrives.
++        let zero = "<tool_call>\n<function=todo>\n</function>\n</tool_call>";
++        assert_eq!(Template::Xml.partial_calls("<tool_call>\n<function=todo>\n</function>", &tools), vec![("todo".into(), "{".into())]);
++        assert_eq!(Template::Xml.parse_calls(zero, &tools).unwrap().1, vec![("todo".into(), "{}".into())]);
++    }
+     /// Issue 247: an empty string parameter has no value newline before its closing tag.
+     #[test]
+     fn partial_empty_string_parameter_does_not_leak_closing_tag() {
 diff --git a/src/gpu_model.rs b/src/gpu_model.rs
 index bb4f76a..60f4aac 100644
 --- a/src/gpu_model.rs
@@ -650,3 +778,49 @@ index a45adf1..261eaaf 100644
 +    }
  }
  
+diff --git a/src/vulkan/shaders/moe_combine.comp b/src/vulkan/shaders/moe_combine.comp
+index a7d515e..b94d8ba 100644
+--- a/src/vulkan/shaders/moe_combine.comp
++++ b/src/vulkan/shaders/moe_combine.comp
+@@ -9,20 +9,22 @@ layout(push_constant) uniform P { F32 x; F32 ye; F32 w; F32 sh; F32 sg; MB mb; I
+ // CPU worker (mb_wait); when the wait gives up nothing is added. Workgroup y = token: x, ye, w, slots, sh, sg and the
+ // CPU result advance by one token's worth.
+ #include "mb_wait.glsl"
+-shared bool miss, ok;
+ void main() {
+     uint seq = uint(p.step.v[1]), tk = gl_WorkGroupID.y, k = p.k, n = p.n;
+     bool mbx = uint64_t(p.mb) != 0;
+-    if (gl_LocalInvocationID.x == 0) {
++    uint ok_u = 1u, miss_u = 0u;
++    if (gl_SubgroupInvocationID == 0) {
+         // The worker answers once for all tokens: tokens without a miss wait too, so all of x is written or none.
++        // Every subgroup waits on its own so each wave executes mb_wait's device-scope Acquire|MakeVisible
++        // directly (AMD proprietary Vulkan drivers read stale BAR words past Wave 0 after a workgroup barrier).
+         bool m = false, any = false;
+         if (mbx) for (uint j = 0; j < gl_NumWorkGroups.y * k; j++) if (p.slots.v[j] < 0) { any = true; m = m || j / k == tk; }
+-        ok = !any || mb_wait(p.mb, seq, p.err);
+-        miss = m;
++        ok_u = (!any || mb_wait(p.mb, seq, p.err)) ? 1u : 0u;
++        miss_u = m ? 1u : 0u;
+     }
+-    // As moe_route's release: barrier() orders only shared memory, so the other invocations need the waiter's
+-    // device-scope acquire to read the CPU result (#346: a wave64 GPU read stale words past the first wave).
+-    controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
++    bool ok = subgroupShuffle(ok_u, 0u) != 0u;
++    bool miss = subgroupShuffle(miss_u, 0u) != 0u;
++    controlBarrier(gl_ScopeSubgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeVisible);
+     uint i = gl_GlobalInvocationID.x;
+     if (i >= n || !ok) return;
+     precise float y = 0.0;
+diff --git a/src/vulkan/shaders/moe_route.comp b/src/vulkan/shaders/moe_route.comp
+index 8a61ac0..0b6ce74 100644
+--- a/src/vulkan/shaders/moe_route.comp
++++ b/src/vulkan/shaders/moe_route.comp
+@@ -34,6 +34,6 @@ void main() {
+     if (miss) for (uint i = gl_LocalInvocationID.x; i < p.nh * p.T; i += 256) p.mb.v[p.h_off + i] = floatBitsToUint(p.h.v[i]);
+     if (gl_LocalInvocationID.x == 0) { p.mb.v[1] = p.T; p.mb.v[8] = 0; }  // word 8: the combine's verdict (mb_wait)
+     // barrier() orders only shared memory: every invocation's mailbox writes must happen before the release below.
+-    controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
++    controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable);
+     if (gl_LocalInvocationID.x == 0) atomicStore(p.mb.v[0], uint(p.step.v[1]), gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+ }

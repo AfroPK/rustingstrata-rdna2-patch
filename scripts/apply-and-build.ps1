@@ -31,11 +31,13 @@ foreach ($tool in @("git", "cargo", "rustc")) {
   }
 }
 
-$repoRoot  = Split-Path -Parent $PSScriptRoot
-$patchFile = Join-Path $repoRoot "patches\rustingstrata-rdna2.patch"
-$topkComp  = Join-Path $repoRoot "shaders\topk_rows.comp"
-$topkSpv   = Join-Path $repoRoot "shaders\topk_rows.spv"
-foreach ($req in @($patchFile, $topkComp, $topkSpv)) {
+$repoRoot    = Split-Path -Parent $PSScriptRoot
+$patchFile   = Join-Path $repoRoot "patches\rustingstrata-rdna2.patch"
+$topkComp    = Join-Path $repoRoot "shaders\topk_rows.comp"
+$topkSpv     = Join-Path $repoRoot "shaders\topk_rows.spv"
+$combineSpv  = Join-Path $repoRoot "shaders\moe_combine.spv"
+$routeSpv    = Join-Path $repoRoot "shaders\moe_route.spv"
+foreach ($req in @($patchFile, $topkComp, $topkSpv, $combineSpv, $routeSpv)) {
   if (-not (Test-Path $req)) { throw "Missing artifact: $req" }
 }
 
@@ -61,9 +63,11 @@ try {
   }
   if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
 
-  Write-Host "[3/5] Installing shaders/topk_rows.{comp,spv} and applying patches/rustingstrata-rdna2.patch..." -ForegroundColor Cyan
-  Copy-Item -Path $topkComp -Destination (Join-Path $InstallDir "src\vulkan\shaders\topk_rows.comp") -Force
-  Copy-Item -Path $topkSpv  -Destination (Join-Path $InstallDir "src\vulkan\spv\topk_rows.spv") -Force
+  Write-Host "[3/5] Installing Vulkan shaders (topk_rows, moe_combine, moe_route) and applying patches/rustingstrata-rdna2.patch..." -ForegroundColor Cyan
+  Copy-Item -Path $topkComp   -Destination (Join-Path $InstallDir "src\vulkan\shaders\topk_rows.comp") -Force
+  Copy-Item -Path $topkSpv    -Destination (Join-Path $InstallDir "src\vulkan\spv\topk_rows.spv") -Force
+  Copy-Item -Path $combineSpv -Destination (Join-Path $InstallDir "src\vulkan\spv\moe_combine.spv") -Force
+  Copy-Item -Path $routeSpv   -Destination (Join-Path $InstallDir "src\vulkan\spv\moe_route.spv") -Force
 
   & git apply --check $patchFile 2>$null
   if ($LASTEXITCODE -eq 0) {
@@ -82,7 +86,11 @@ try {
   $env:RUSTFLAGS = "-C target-cpu=native"
 
   if (-not $SkipTest) {
-    Write-Host "[4/5] Running live Vulkan GPU bit-exactness test (vulkan_topk_rows_matches_cpu)..." -ForegroundColor Cyan
+    Write-Host "[4/5] Running unit & live Vulkan GPU tests (chat, spv_smem, vulkan_topk_rows_matches_cpu)..." -ForegroundColor Cyan
+    & cargo test --lib chat
+    if ($LASTEXITCODE -ne 0) { throw "chat unit tests failed" }
+    & cargo test --lib spv_smem
+    if ($LASTEXITCODE -ne 0) { throw "SPIR-V shared-memory check failed" }
     & cargo test --lib vulkan_topk_rows_matches_cpu -- --nocapture
     if ($LASTEXITCODE -ne 0) { throw "GPU topk_rows unit test failed" }
   } else {
