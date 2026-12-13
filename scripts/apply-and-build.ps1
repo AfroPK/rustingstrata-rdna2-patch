@@ -96,6 +96,8 @@ try {
     Write-Host "[4/5] Running unit & live Vulkan GPU tests (chat, spv_smem, topk_rows, hc_fusions, moe_gemv_q, attn_decode_gqa, qsa_select)..." -ForegroundColor Cyan
     & cargo test --lib chat
     if ($LASTEXITCODE -ne 0) { throw "chat unit tests failed" }
+    & cargo test --bin rustingstrata reply_keep_len_drops_speculative_past_eos_and_limit
+    if ($LASTEXITCODE -ne 0) { throw "reply_keep_len unit test failed" }
     & cargo test --lib shortlist_oob_sliding_window_and_prompt_ratio
     if ($LASTEXITCODE -ne 0) { throw "shortlist OOB unit test failed" }
     & cargo test --lib on_host_range_parsing

@@ -46,6 +46,7 @@ export RUSTFLAGS="-C target-cpu=native"
 if [ "${SKIP_TEST:-0}" != "1" ]; then
   echo "[4/5] Running unit & live Vulkan GPU tests (chat, spv_smem, topk_rows, hc_fusions, moe_gemv_q, attn_decode_gqa, qsa_select)..."
   cargo test --lib chat
+  cargo test --bin rustingstrata reply_keep_len_drops_speculative_past_eos_and_limit
   cargo test --lib shortlist_oob_sliding_window_and_prompt_ratio
   cargo test --lib on_host_range_parsing
   cargo test --lib spv_smem

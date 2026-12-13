@@ -119,6 +119,9 @@ Profiling live 25K–55K coding sessions exposed 4 deep-context bottlenecks on A
    - `update_short_oob` requires `oob > 4 && oob > 5%` for long prompts (`len > 64`) and tracks a 64-token sliding bitmask (`Cell<u64>`) during decode (still disables immediately on CJK/non-Latin, verified via `shortlist_oob_sliding_window_and_prompt_ratio`).
 4. **WDDM-safe `kv_resize` & half-open `STRATA_KV_HOST=A..B` (`src/gpu_model.rs`, `src/host_attn.rs`):**
    - Proactively shrinks `ExpertCache` before growing VRAM KV under `STRATA_KV_GROW_MOE=1` on Windows WDDM so `new_total + slack` fits with `0 MiB` spill, and adds half-open range syntax (`STRATA_KV_HOST=0..40`) for 8 GB cards that want to keep `blk.40` in VRAM while offloading main KV layers.
+5. **Multi-turn Qwen4 KV prefix-cache fix (`src/chat.rs`, `src/gpu_model.rs`, `src/main.rs`):**
+   - **Template-aware `--thinking-budget` close:** Qwen4 renders `<think>{r.trim()}</think>{c.trim()}` with zero newlines around `</think>`, whereas upstream `decode()` always injected `\n</think>\n\n`, breaking Turn 2's prefix match and forcing 100–120s re-prefills. Now injects bare `</think>` on Qwen4 (and waits off trailing whitespace right at the budget boundary).
+   - **Hybrid MTP + n-gram rollback past EOS / `max_tokens`:** `reply_keep_len()` truncates `fed` at `eos + 1` (or `out.len()` minus trailing whitespace) and enables `keep_reply` / `mark_reply` rollback for `hybrid_spec_step` (`mtp.is_some()` + `ngram.is_some()`), lifting Turn 2 KV cache hit rate from **0% → 100%** across multi-tool turns, `finish=length`, and `--thinking-budget` closes (`407/426`, `649/662`, `810/822` verified live).
 
 ---
 
