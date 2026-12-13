@@ -6,10 +6,10 @@
   Target directory for the RustingStrata checkout and release build. Default: C:\Tools\rustingstrata-main
 
 .PARAMETER Commit
-  Verified upstream RustingStrata commit SHA tested on RX 6750 XT (ca1ec6f). Pass -Latest to test against origin/main.
+  Verified upstream RustingStrata v1.8.4 commit SHA tested on RX 6750 XT (1430b05). Pass -Latest to test against origin/main.
 
 .PARAMETER SkipTest
-  Skip the live RX GPU hardware unit test (`vulkan_topk_rows_matches_cpu`).
+  Skip the live RX GPU hardware unit tests (`vulkan_topk_rows_matches_cpu`, `vulkan_hc_fusions_bit_exact`, `vulkan_moe_gemv_q_bit_exact`).
 
 .EXAMPLE
   .\scripts\apply-and-build.ps1
@@ -18,7 +18,7 @@
 [CmdletBinding()]
 param(
   [string]$InstallDir = "C:\Tools\rustingstrata-main",
-  [string]$Commit = "ca1ec6f62bf5f8623d67531ed8e1d572570932ba",
+  [string]$Commit = "1430b0515f5403d40064b119c18d6034b43e5dc7",
   [switch]$Latest,
   [switch]$SkipTest
 )
@@ -33,12 +33,19 @@ foreach ($tool in @("git", "cargo", "rustc")) {
 
 $repoRoot    = Split-Path -Parent $PSScriptRoot
 $patchFile   = Join-Path $repoRoot "patches\rustingstrata-rdna2.patch"
-$topkComp    = Join-Path $repoRoot "shaders\topk_rows.comp"
-$topkSpv     = Join-Path $repoRoot "shaders\topk_rows.spv"
-$combineSpv  = Join-Path $repoRoot "shaders\moe_combine.spv"
-$routeSpv    = Join-Path $repoRoot "shaders\moe_route.spv"
-foreach ($req in @($patchFile, $topkComp, $topkSpv, $combineSpv, $routeSpv)) {
-  if (-not (Test-Path $req)) { throw "Missing artifact: $req" }
+$spvFiles    = @(
+  "topk_rows.spv",
+  "hc_write_norm.spv",
+  "hc_write_norm_nofp64.spv",
+  "hc_mix_q.spv",
+  "hc_mix_q_nofp64.spv",
+  "gemv_q.spv",
+  "moe_gemv_q.spv"
+)
+if (-not (Test-Path $patchFile)) { throw "Missing artifact: $patchFile" }
+foreach ($spv in $spvFiles) {
+  $p = Join-Path $repoRoot "shaders\$spv"
+  if (-not (Test-Path $p)) { throw "Missing artifact: $p" }
 }
 
 if (-not (Test-Path $InstallDir)) {
@@ -63,11 +70,10 @@ try {
   }
   if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
 
-  Write-Host "[3/5] Installing Vulkan shaders (topk_rows, moe_combine, moe_route) and applying patches/rustingstrata-rdna2.patch..." -ForegroundColor Cyan
-  Copy-Item -Path $topkComp   -Destination (Join-Path $InstallDir "src\vulkan\shaders\topk_rows.comp") -Force
-  Copy-Item -Path $topkSpv    -Destination (Join-Path $InstallDir "src\vulkan\spv\topk_rows.spv") -Force
-  Copy-Item -Path $combineSpv -Destination (Join-Path $InstallDir "src\vulkan\spv\moe_combine.spv") -Force
-  Copy-Item -Path $routeSpv   -Destination (Join-Path $InstallDir "src\vulkan\spv\moe_route.spv") -Force
+  Write-Host "[3/5] Installing precompiled SPIR-V shaders and applying patches/rustingstrata-rdna2.patch..." -ForegroundColor Cyan
+  foreach ($spv in $spvFiles) {
+    Copy-Item -Path (Join-Path $repoRoot "shaders\$spv") -Destination (Join-Path $InstallDir "src\vulkan\spv\$spv") -Force
+  }
 
   & git apply --check $patchFile 2>$null
   if ($LASTEXITCODE -eq 0) {
@@ -86,13 +92,17 @@ try {
   $env:RUSTFLAGS = "-C target-cpu=native"
 
   if (-not $SkipTest) {
-    Write-Host "[4/5] Running unit & live Vulkan GPU tests (chat, spv_smem, vulkan_topk_rows_matches_cpu)..." -ForegroundColor Cyan
+    Write-Host "[4/5] Running unit & live Vulkan GPU tests (chat, spv_smem, topk_rows, hc_fusions, moe_gemv_q)..." -ForegroundColor Cyan
     & cargo test --lib chat
     if ($LASTEXITCODE -ne 0) { throw "chat unit tests failed" }
     & cargo test --lib spv_smem
     if ($LASTEXITCODE -ne 0) { throw "SPIR-V shared-memory check failed" }
     & cargo test --lib vulkan_topk_rows_matches_cpu -- --nocapture
     if ($LASTEXITCODE -ne 0) { throw "GPU topk_rows unit test failed" }
+    & cargo test --lib vulkan_hc_fusions_bit_exact -- --nocapture
+    if ($LASTEXITCODE -ne 0) { throw "GPU HC fusions bit-exact test failed" }
+    & cargo test --lib vulkan_moe_gemv_q_bit_exact -- --nocapture
+    if ($LASTEXITCODE -ne 0) { throw "GPU moe_gemv_q bit-exact test failed" }
   } else {
     Write-Host "[4/5] Skipping GPU unit test (-SkipTest)." -ForegroundColor Yellow
   }

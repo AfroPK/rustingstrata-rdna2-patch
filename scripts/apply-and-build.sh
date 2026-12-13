@@ -4,14 +4,11 @@
 set -euo pipefail
 
 INSTALL_DIR="${1:-$HOME/rustingstrata-main}"
-COMMIT="${COMMIT:-ca1ec6f62bf5f8623d67531ed8e1d572570932ba}"
+COMMIT="${COMMIT:-1430b0515f5403d40064b119c18d6034b43e5dc7}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 PATCH_FILE="$REPO_ROOT/patches/rustingstrata-rdna2.patch"
-TOPK_COMP="$REPO_ROOT/shaders/topk_rows.comp"
-TOPK_SPV="$REPO_ROOT/shaders/topk_rows.spv"
-COMBINE_SPV="$REPO_ROOT/shaders/moe_combine.spv"
-ROUTE_SPV="$REPO_ROOT/shaders/moe_route.spv"
+SPV_FILES=(topk_rows.spv hc_write_norm.spv hc_write_norm_nofp64.spv hc_mix_q.spv hc_mix_q_nofp64.spv gemv_q.spv moe_gemv_q.spv)
 
 for tool in git cargo rustc; do
   command -v "$tool" >/dev/null 2>&1 || { echo "Missing required tool: $tool" >&2; exit 1; }
@@ -29,11 +26,10 @@ cd "$INSTALL_DIR"
 echo "[2/5] Checking out verified commit $COMMIT..."
 git checkout --detach "$COMMIT"
 
-echo "[3/5] Installing Vulkan shaders (topk_rows, moe_combine, moe_route) and applying patches/rustingstrata-rdna2.patch..."
-cp -f "$TOPK_COMP"   "$INSTALL_DIR/src/vulkan/shaders/topk_rows.comp"
-cp -f "$TOPK_SPV"    "$INSTALL_DIR/src/vulkan/spv/topk_rows.spv"
-cp -f "$COMBINE_SPV" "$INSTALL_DIR/src/vulkan/spv/moe_combine.spv"
-cp -f "$ROUTE_SPV"   "$INSTALL_DIR/src/vulkan/spv/moe_route.spv"
+echo "[3/5] Installing precompiled SPIR-V shaders and applying patches/rustingstrata-rdna2.patch..."
+for spv in "${SPV_FILES[@]}"; do
+  cp -f "$REPO_ROOT/shaders/$spv" "$INSTALL_DIR/src/vulkan/spv/$spv"
+done
 
 if git apply --check "$PATCH_FILE" 2>/dev/null; then
   git apply "$PATCH_FILE"
@@ -48,10 +44,12 @@ fi
 export RUSTFLAGS="-C target-cpu=native"
 
 if [ "${SKIP_TEST:-0}" != "1" ]; then
-  echo "[4/5] Running unit & live Vulkan GPU tests (chat, spv_smem, vulkan_topk_rows_matches_cpu)..."
+  echo "[4/5] Running unit & live Vulkan GPU tests (chat, spv_smem, topk_rows, hc_fusions, moe_gemv_q)..."
   cargo test --lib chat
   cargo test --lib spv_smem
   cargo test --lib vulkan_topk_rows_matches_cpu -- --nocapture
+  cargo test --lib vulkan_hc_fusions_bit_exact -- --nocapture
+  cargo test --lib vulkan_moe_gemv_q_bit_exact -- --nocapture
 fi
 
 echo "[5/5] Building native release binary..."

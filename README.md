@@ -11,9 +11,9 @@
 
 <p><img src=".github/assets/section-about.png" alt="01 About" width="100%"></p>
 
-**`{ rustingstrata-rdna2-patch }`**: Vulkan 1.3 GPU `topk_rows` shader, Windows WDDM VRAM headroom fix, and partial-MoE sampling optimizations for [RustingStrata](https://github.com/RustingStudio/RustingStrata) on AMD RDNA2 (`gfx103x`) GPUs.
+**`{ rustingstrata-rdna2-patch }`**: Vulkan 1.3 GPU `topk_rows` shader, Hyper-Connection kernel fusions (`hc_write_norm`, `gemvq2_silu`, `hc_mix_q`), `moe_gemv_q` RDNA2 occupancy & `subgroupBallot` + VGPR preload optimizations, Windows WDDM VRAM headroom fix, and partial-MoE sampling optimizations for [RustingStrata](https://github.com/RustingStudio/RustingStrata) (`v1.8.4` / `1430b05`) on AMD RDNA2 (`gfx103x`) GPUs.
 
-I built this patch while tuning **Qwen4-35B-A3B** at **128K context** on my **RX 6750 XT (12 GB)** after profiling why real sampled coding agents (`temp=0.6`, `reasoning_effort: high`) were losing 15–30% speed compared to greedy benchmarks and why cold requests hit WDDM OOMs. The patch is model-agnostic — it speeds up sampled Vulkan decode and fixes WDDM VRAM allocation for **any** model you run on `RustingStrata`.
+I built this patch while tuning **Qwen4-35B-A3B** at **128K context** on my **RX 6750 XT (12 GB)** — cutting GPU barriers by **30.4%**, speeding up `moe_gemv_q` down projections by **2.23×**, and pushing controlled 1024-token `seed=42` decode from **71.6 / 87.2 / 45.5 tok/s** (`ca1ec6f` baseline) up to **119.3 / 133.6 / 82.4 tok/s** (mean **111.8 tok/s**, **+64.2%**). The Vulkan kernel wins, GPU top-k sampling, and WDDM headroom fix are model-agnostic and benefit any model you run on `RustingStrata`.
 
 > [!NOTE]
 > - **Upstream PRs (`RustingStudio/RustingStrata`):** **[#404](https://github.com/RustingStudio/RustingStrata/pull/404)** (`moe_combine` AMD multi-token wave-sync fix — **MERGED** into `main`), **[#397](https://github.com/RustingStudio/RustingStrata/pull/397)** (`topk_rows.spv` + exact top-k verify), **[#405](https://github.com/RustingStudio/RustingStrata/pull/405)** (`chat.rs` XML tool-call hardening), **[#423](https://github.com/RustingStudio/RustingStrata/pull/423)** (Windows WDDM headroom), and **[#424](https://github.com/RustingStudio/RustingStrata/pull/424)** (`STRATA_MTP_ADAPT_THRESH`). All `.spv` shaders are compiled with `glslc --target-env=vulkan1.3 -O` matching upstream `tools/gen_spirv.sh`.
@@ -23,12 +23,14 @@ I built this patch while tuning **Qwen4-35B-A3B** at **128K context** on my **RX
 
 | | Feature | What it does |
 |---|---|---|
+| 🚀 | **Vulkan `moe_gemv_q` ballot dedup + `nsb=2` VGPR preload + `rpw` scaling** | Replaces 2-barrier `atomicAdd` dedup with 1-barrier `subgroupBallot` (`nslots <= 32`), preloads `nsb=2` quantized `xq` into VGPRs (eliminating RDNA2 16 KB L0 cache thrash on `2048x512` down projections), and scales multi-token `rpw = 8192 / cols` (`STRATA_VK_MOE_RPW_NUM`, default `8192`) instead of hardcoding `1` — cutting `moe_gemv_q` down from **113.9 → 51.1 µs/call (2.23× faster!)** and gate/up **127.0 → 103.3 µs/call** (0-ULP bit-exact). |
+| 🔥 | **Vulkan Hyper-Connection kernel fusions + DeltaNet `l2_norm` batching** | Fuses `hc_write + rms_norm_streams + quant_xq` (`hc_write_norm.spv`, >2.3× faster), `gemvq2 + hc_silu` (`gemv_q.spv` trailing `hsc`, 0 ms overhead), and `hc_mix + quant_xq` (`hc_mix_q.spv`, -22%), and moves multi-token DeltaNet `l2_norm` into `g.batch` — cutting total GPU barriers by **30.4%** (`77,894 → 54,193`, 0-ULP bit-exact). |
 | ⚡ | **Vulkan 1.3 GPU `topk_rows.spv`** | Extracts top-32 `(token_id, logit)` on GPU using existing scratch (0 extra VRAM), cutting sampled D2H copies from **4–6 MB → 1 KB/step** (`+29.2%` sampled code, `+15–22%` 14K thinking, 100% bit-exact). |
-| 🧩 | **Multi-token `moe_combine.spv` wave-sync fix** | Fixes a critical AMD Adrenalin Vulkan race where Waves 1–7 in `moe_combine.comp` (`nt > 1`, i.e., `--mtp > 0` or `--spec-type`) read stale CPU mailbox BAR words after a workgroup barrier — restoring **100% bit-exact `--mtp 3 == --mtp 0` deterministic parity**, eliminating cold garbled/doubled tokens, and lifting cold MTP acceptance **48.0% → 68.4%** (+20.4 pts). |
+| ✂️ | **Opt-in lossless MTP shortlist cap (`STRATA_MTP_SHORT_MAX`)** | Optional BPE frequency cap on MTP draft `lm_head` rows (preserving all special tokens and `short_oob > 4` auto-fallback to full vocab). On Qwen4's 248K vocab, `STRATA_MTP_SHORT_MAX=96000` trims `143,038 → 94,498` rows (**-36.8% `MTP lm_head` GPU time**, +2–3 tok/s across every prompt, 100% lossless target verify). |
 | 🛠️ | **Hardened XML tool-call parser (`src/chat.rs`)** | Recovers bare schema parameter tags (`<op>...</parameter>`) and stray parameter-name whitespace, and holds back the opening `{` SSE delta until a valid parameter or `</function>` arrives so malformed calls never leak a dangling `Raw JSON: {`. |
 | 🛡️ | **WDDM VRAM headroom (`STRATA_WDDM_SLACK_MB`)** | Reserves `lazy_scratch + slack` (defaults to `64 MiB` on Windows WDDM, `0 MiB` on Linux/macOS; **`512` MiB** recommended on Windows desktop/remote streaming for **0 MiB silent WDDM PCIe spill**, `+16–29%` over tight `32` MiB packing!) even when `--vram-margin` is omitted. |
-| 🎯 | **Graded partial-MoE MTP (`STRATA_MTP_ADAPT_THRESH`)** | Replaces the binary `11/12` cliff with a smooth `k -> 2 -> 1` curve (**`7,5`** recommended with `topk_rows.spv`) so partial-offload MoEs keep drafting during `<think>` prose (`75+ tok/s` even at ~52% accept) instead of collapsing to `k=1`. |
-| 🧹 | **Zero-clone fallback & zero-alloc DRY** | In-place `verify_flat` / `pick_mut` / `accept_mut` + zero-alloc `dry_penalties` eliminate 4 MB/step row copies, 1 MB penalty clones, and per-step `HashMap` allocations — plus a DRY + 8-token cycle guard for `--think-temp 0`. |
+| 🎯 | **Graded partial-MoE MTP (`STRATA_MTP_ADAPT_THRESH`)** | Replaces the binary `11/12` cliff with a smooth `k -> 2 -> 1` curve (**`7,5`** recommended with `topk_rows.spv`) so partial-offload MoEs keep drafting during `<think>` prose instead of collapsing to `k=1`. |
+| 🧹 | **Zero-clone fallback & zero-alloc DRY** | In-place `verify_flat` / `pick_mut` / `accept_mut` + zero-alloc `dry_penalties` eliminate 4 MB/step row copies, 1 MB penalty clones, and per-step `HashMap` allocations. |
 
 <p><img src=".github/assets/section-setup.png" alt="03 Setup" width="100%"></p>
 
@@ -40,8 +42,8 @@ I built this patch while tuning **Qwen4-35B-A3B** at **128K context** on my **RX
 git clone https://github.com/AfroPK/rustingstrata-rdna2-patch.git
 cd rustingstrata-rdna2-patch
 
-# Clones RustingStrata (verified commit ca1ec6f), copies topk_rows.{comp,spv},
-# applies patches/rustingstrata-rdna2.patch, runs the live GPU unit test,
+# Clones RustingStrata (verified v1.8.4 commit 1430b05), copies precompiled .spv shaders,
+# applies patches/rustingstrata-rdna2.patch, runs all live GPU bit-exactness unit tests,
 # and builds a native CPU release binary at C:\Tools\rustingstrata-main\target\release\rustingstrata.exe
 .\scripts\apply-and-build.ps1
 ```
@@ -56,9 +58,9 @@ cd rustingstrata-rdna2-patch
 
 ### Apply manually to an existing `RustingStrata` checkout
 
-1. Copy [`shaders/topk_rows.comp`](shaders/topk_rows.comp) → `src/vulkan/shaders/topk_rows.comp`, plus the precompiled SPIR-V binaries [`shaders/topk_rows.spv`](shaders/topk_rows.spv), [`shaders/moe_combine.spv`](shaders/moe_combine.spv), and [`shaders/moe_route.spv`](shaders/moe_route.spv) → `src/vulkan/spv/`.
-2. Apply the patch: `git apply /path/to/patches/rustingstrata-rdna2.patch`.
-3. Verify parser, SPIR-V, and GPU bit-exactness on your own card: `cargo test --lib chat && cargo test --lib spv_smem && cargo test --lib vulkan_topk_rows_matches_cpu -- --nocapture`.
+1. Copy the 7 precompiled SPIR-V binaries from [`shaders/`](shaders/) (`topk_rows.spv`, `hc_write_norm.spv`, `hc_write_norm_nofp64.spv`, `hc_mix_q.spv`, `hc_mix_q_nofp64.spv`, `gemv_q.spv`, `moe_gemv_q.spv`) → `src/vulkan/spv/`.
+2. Apply the patch on `v1.8.4` (`1430b05`): `git apply /path/to/patches/rustingstrata-rdna2.patch`.
+3. Verify parser, SPIR-V, and GPU bit-exactness on your own card: `cargo test --lib chat && cargo test --lib vulkan -- --nocapture`.
 4. Build natively: `RUSTFLAGS="-C target-cpu=native" cargo build --release`.
 
 ### Recommended RDNA2 environment variables
@@ -73,6 +75,7 @@ $env:STRATA_NO_PAGEOUT       = "1"     # Keep host expert pages from OS working-
 $env:STRATA_MOE_PREFETCH     = "1"     # MoE only: prefetch into RDNA2 96 MB Infinity Cache
 $env:STRATA_WDDM_SLACK_MB    = "512"   # Patch: zero WDDM PCIe VRAM spill under desktop/Parsec/Sunshine (+16-29% vs 32)
 $env:STRATA_MTP_ADAPT_THRESH = "7,5"   # Patch: graded partial-MoE MTP depth (>=7 -> 3, >=5 -> 2, <5 -> 1)
+$env:STRATA_MTP_SHORT_MAX    = "96000" # Patch (Qwen4 248K English/code): 94.5K lossless MTP shortlist (-36.8% lm_head)
 # Sparse / hybrid-recurrent models ONLY (e.g. Qwen4 — omit on dense full-attention models!):
 $env:STRATA_KV_HOST          = "all"
 $env:STRATA_HA_NO_STAGE      = "1"     # Optional: +66 GPU experts, slightly slower 114K prefill
@@ -90,9 +93,30 @@ Full architecture notes, math proof, and every env var are documented in [`docs/
 
 <p><img src=".github/assets/section-benchmarks.png" alt="05 Benchmarks" width="100%"></p>
 
-Measured on **RX 6750 XT 12 GB (`gfx1031`) · Ryzen 7 5700X · 32 GB DDR4-3200 · Windows 11 · Adrenalin `26.11.2`** running Qwen4-35B-A3B (`ISTA IQ3_XXS`) at **128K (`--ctx 131072`)** with `7,308 / 10,496` GPU experts:
+Measured on **RX 6750 XT 12 GB (`gfx1031`) · Ryzen 7 5700X · 32 GB DDR4-3200 · Windows 11 · Adrenalin `26.11.2`** running Qwen4-35B-A3B (`ISTA IQ3_XXS`) at **128K (`--ctx 131072`)** with `6,888 / 10,496` GPU experts:
 
-### Seed-locked (`seed=42`) A/B: GPU `topk_rows.spv` OFF vs ON (same binary, `temp=0.6` + DRY `0.8/3`)
+### Controlled `seed=42`, profile-locked 1024-token progression (`ca1ec6f` → `v1.8.4` + Vulkan RDNA2 patch)
+
+| Build (`--ctx 131072`, `temp=0.6`, `answer-temp=0.25`, DRY `0.8/3`) | Breakout Code | Space Invaders Code | Raft `high` `<think>` | 3-Prompt Mean | vs `ca1ec6f` |
+|---|---:|---:|---:|---:|---:|
+| Baseline (`ca1ec6f` + `topk_rows`, LTO) | 71.6 tok/s | 87.2 tok/s | 45.5 tok/s | **68.1 tok/s** | — |
+| Upstream `v1.8.4` (`1430b05`, multi-token AVX2 CPU MoE + our 4 PRs) | 98.8 tok/s | 107.3 tok/s | 76.2 tok/s | **94.1 tok/s** | +38.2% |
+| + `moe_gemv_q` `rpw` scaling (`4096/cols`) alone | 112.0 tok/s | 116.0 tok/s | 79.8 tok/s | **102.6 tok/s** | +50.7% |
+| + Vulkan HC fusions (`hc_write_norm`, `gemvq2_silu`, `hc_mix_q`) + DeltaNet `l2_norm` batch | 117.2 tok/s | 118.8 tok/s | 83.3 tok/s | **106.4 tok/s** | +56.2% |
+| **Final native LTO (`ballot` + `nsb=2` preload + `rpw=8192/cols`, default 143K shortlist)** | **117.9 tok/s** | **131.9 tok/s** | **75.6–82.4 tok/s** | **108.5–110.3 tok/s** | **+59–62%** |
+| **Final native LTO + `STRATA_MTP_SHORT_MAX=96000` (lossless 94.5K shortlist)** | **119.3 tok/s** | **133.6 tok/s** | **82.4–83.6 tok/s** | **111.8–112.4 tok/s** | **+64.2–65.1%** |
+
+### Hardware GPU kernel profile (`STRATA_VK_PROF=1`, 120 greedy tokens on RX 6750 XT)
+
+| Kernel / Metric | Upstream `v1.8.4` (`rpw=1`, no HC fuse) | **Patched `v1.8.4` LTO + `SH96K`** | Speedup |
+|---|---:|---:|---:|
+| Total active GPU kernel sum | `1,435.25 ms` | **`1,191.47 ms`** | **-17.0%** |
+| Total GPU barriers (`_barrier_gap`) | `77,894` | **`54,193`** | **-30.4%** |
+| `moe_gemv_q` down (`2048x512`) | `147.63 ms` (`113.9 µs`, `g8192`) | **`71.75 ms` (`51.1 µs`, `g512`)** | **2.23× faster** |
+| `moe_gemv_q` gate/up (`512x2048`) | `169.12 ms` (`127.0 µs`, `g4096`) | **`137.64 ms` (`103.3 µs`, `g1024`)** | **-18.6%** |
+| `MTP lm_head` (`gemv_q:Q6_K`) | `128.82 ms` (`143,038` rows) | **`81.38 ms` (`94,498` rows)** | **-36.8%** |
+
+### Seed-locked (`seed=42`) A/B: GPU `topk_rows.spv` OFF vs ON (earlier `ca1ec6f` isolation, `temp=0.6` + DRY `0.8/3`)
 
 | Config | 14K Sampled `high` (`1,024` tok) | Short Sampled Code (`temp=0.6`) | Short Greedy Code (`temp=0`) |
 |---|---:|---:|---:|
@@ -117,7 +141,7 @@ Measured on **RX 6750 XT 12 GB (`gfx1031`) · Ryzen 7 5700X · 32 GB DDR4-3200 �
 - **Recompiling the shader:** Only needed if you edit [`shaders/topk_rows.comp`](shaders/topk_rows.comp) — run `.\scripts\compile-shader.ps1` with `glslc` or `glslang` (`scoop install glslang`).
 - **A/B verification on your own card:** Set `STRATA_NO_GPU_TOPK=1` to disable GPU `topk_rows` at runtime without rebuilding and measure the exact delta on your GPU.
 - **Other RDNA2 GPUs:** Works on any RX 6000 card (8 GB / 12 GB / 16 GB). On 16 GB cards (RX 6800 / 6900 / 6950 XT), `ExpertCache` auto-scales to ~9,800–10,496 GPU experts.
-- **Upstream & license:** Built on [RustingStudio/RustingStrata](https://github.com/RustingStudio/RustingStrata) (`ca1ec6f`): [PR #404](https://github.com/RustingStudio/RustingStrata/pull/404) (**merged**), [PR #397](https://github.com/RustingStudio/RustingStrata/pull/397), [PR #405](https://github.com/RustingStudio/RustingStrata/pull/405), [PR #423](https://github.com/RustingStudio/RustingStrata/pull/423), and [PR #424](https://github.com/RustingStudio/RustingStrata/pull/424). Patch, shaders, and scripts released under the [MIT License](LICENSE).
+- **Upstream & license:** Built on [RustingStudio/RustingStrata](https://github.com/RustingStudio/RustingStrata) (`v1.8.4` / `1430b05`): [PR #404](https://github.com/RustingStudio/RustingStrata/pull/404) (**merged in v1.8.4**), [PR #397](https://github.com/RustingStudio/RustingStrata/pull/397), [PR #405](https://github.com/RustingStudio/RustingStrata/pull/405), [PR #423](https://github.com/RustingStudio/RustingStrata/pull/423), and [PR #424](https://github.com/RustingStudio/RustingStrata/pull/424), plus Vulkan HC fusions, `moe_gemv_q` ballot/preload/rpw optimizations, and `STRATA_MTP_SHORT_MAX`. Patch, shaders, and scripts released under the [MIT License](LICENSE).
 
 <p align="center">
   <img src=".github/assets/footer.png" alt="play games · make games" width="100%">
