@@ -167,10 +167,35 @@ index f353118..eed48e6 100644
      #[test]
      fn partial_empty_string_parameter_does_not_leak_closing_tag() {
 diff --git a/src/gpu_model.rs b/src/gpu_model.rs
-index d1ac535..bc03955 100644
+index d1ac535..71e06d6 100644
 --- a/src/gpu_model.rs
 +++ b/src/gpu_model.rs
-@@ -618,20 +618,21 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) ->
+@@ -88,6 +88,15 @@ use host_share::{HOST_BLOCKS, HostShare};
+ /// A tensor `GpuModel::load_part` never uploads: the PLE table stays on the CPU.
+ fn cpu_only(name: &str) -> bool { name == "per_layer_token_embd.weight" }
+ 
++/// Extra VRAM headroom kept free on Windows WDDM (default 64 MiB; override via `STRATA_WDDM_SLACK_MB`).
++/// Linux/macOS return 0 unless `STRATA_WDDM_SLACK_MB` is explicitly set.
++fn wddm_slack_bytes() -> usize {
++    std::env::var("STRATA_WDDM_SLACK_MB")
++        .ok()
++        .and_then(|v| v.parse::<usize>().ok())
++        .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20
++}
++
+ /// What is allocated in device memory after the expert slots and has no budget of its own: the prefetch's i32 per
+ /// token per expert used, `HostShare`'s hidden buffer, and the hyper-connection counts. Each takes an allocation of its
+ /// own, which HIP rounds to 2 MiB and Vulkan gives its own block, so the reserve adds a granule per buffer. The prefill
+@@ -541,7 +550,7 @@ struct DFlashGpu {
+     /// Number of verified target rows (`0..=TMAX`) in `th` waiting to be committed to `layers[*].kc/vc`.
+     pend_ctx: usize,
+     short: Option<Shortlist>,
+-    short_oob: std::cell::Cell<usize>,
++    short_oob: std::cell::Cell<u64>,
+     use_short: std::cell::Cell<bool>,
+     cur_block: std::cell::Cell<usize>,
+     low_streak: std::cell::Cell<u8>,
+@@ -618,20 +627,21 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) ->
          raw
      };
  
@@ -202,10 +227,37 @@ index d1ac535..bc03955 100644
          if keep {
              ids.push(i as u32);
              in_set[i] = true;
-@@ -667,10 +668,28 @@ struct MtpHead {
+@@ -662,15 +672,53 @@ struct MtpHead {
+     adapt_skip: u8,
+     /// Sorted ASCII/Latin/Greek/Math/Code/Special vocab subset for fast MTP draft `lm_head` (`0.55 MB` index buffer).
+     short: Option<Shortlist>,
+-    /// Count of out-of-shortlist tokens seen in the current sequence; >4 auto-disables shortlist cleanly.
+-    short_oob: std::cell::Cell<usize>,
++    /// 64-token sliding bitmask of out-of-shortlist decoded tokens (>4 in window disables shortlist).
++    short_oob: std::cell::Cell<u64>,
      use_short: std::cell::Cell<bool>,
  }
  
++/// Updates the shortlist out-of-vocabulary sliding window and returns `(new_window, keep_shortlist)`.
++/// - Long prompts (`tokens.len() > 64`): only disable when `> 4` AND `> 5%` of tokens fall outside the shortlist
++///   (disables immediately for CJK/non-Latin prompts without false-triggering on Unicode symbols in 25K-128K code prompts).
++/// - Decode / short sequences (`tokens.len() <= 64`): 64-token rolling bitmask — disables within 5 OOB tokens in a
++///   64-token window without false-triggering on scattered Unicode comments over a 20K-token reply.
++fn update_short_oob(in_set: &[bool], mut win: u64, tokens: &[u32]) -> (u64, bool) {
++    if tokens.len() > 64 {
++        let oob = tokens.iter().filter(|&&tok| !in_set.get(tok as usize).copied().unwrap_or(false)).count();
++        return (win, !(oob > 4 && oob * 20 > tokens.len()));
++    }
++    for &tok in tokens {
++        let miss = !in_set.get(tok as usize).copied().unwrap_or(false);
++        win = (win << 1) | u64::from(miss);
++        if win.count_ones() > 4 {
++            return (win, false);
++        }
++    }
++    (win, true)
++}
++
 +fn parse_mtp_adapt_thresh(s: &str) -> Option<(u32, u32)> {
 +    let mut it = s.split(',').filter_map(|p| p.trim().parse::<u32>().ok());
 +    Some((it.next()?, it.next()?))
@@ -231,7 +283,7 @@ index d1ac535..bc03955 100644
      let low = if partially_resident {
          hits12 < if is_eagle { 7 } else { 11 }
      } else {
-@@ -1812,7 +1831,20 @@ impl<'a> GpuModel<'a> {
+@@ -1812,7 +1860,17 @@ impl<'a> GpuModel<'a> {
                  // leaving rounding slack). `after_pools` counts the ones that are known; the backend also grows some
                  // scratch lazily after the slots (the int8 activation buffer of `q8_x`, which `lazy_scratch` sizes from the chunk
                  // and the widest GEMM input), and the floor refuses it when the slots took free minus margin to the byte.
@@ -243,17 +295,70 @@ index d1ac535..bc03955 100644
 +                // leaving Linux/macOS behavior unchanged when `STRATA_WDDM_SLACK_MB` is unset.
 +                None => {
 +                    let wddm_reserve = cfg!(target_os = "windows") || std::env::var_os("STRATA_WDDM_SLACK_MB").is_some();
-+                    let slack = std::env::var("STRATA_WDDM_SLACK_MB")
-+                        .ok()
-+                        .and_then(|v| v.parse::<usize>().ok())
-+                        .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20;
++                    let slack = wddm_slack_bytes();
 +                    let lazy = if floor_on || wddm_reserve { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 };
 +                    free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
 +                }
              };
              Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
          } else { None };
-@@ -2869,13 +2901,78 @@ impl<'a> GpuModel<'a> {
+@@ -1999,20 +2057,12 @@ impl<'a> GpuModel<'a> {
+     }
+ 
+     pub(super) fn note_short_tokens(&self, tokens: &[u32]) {
+-        let track = |short: &Option<Shortlist>, oob_c: &std::cell::Cell<usize>, use_c: &std::cell::Cell<bool>| {
++        let track = |short: &Option<Shortlist>, oob_c: &std::cell::Cell<u64>, use_c: &std::cell::Cell<bool>| {
+             if !use_c.get() { return; }
+             let Some(sl) = short else { return };
+-            let mut oob = oob_c.get();
+-            for &tok in tokens {
+-                if !sl.in_set.get(tok as usize).copied().unwrap_or(false) {
+-                    oob += 1;
+-                    if oob > 4 {
+-                        use_c.set(false);
+-                        break;
+-                    }
+-                }
+-            }
+-            oob_c.set(oob);
++            let (win, keep) = update_short_oob(&sl.in_set, oob_c.get(), tokens);
++            oob_c.set(win);
++            if !keep { use_c.set(false); }
+         };
+         let t = self.tail();
+         if let Some(h) = &t.mtp { track(&h.short, &h.short_oob, &h.use_short); }
+@@ -2363,11 +2413,29 @@ impl<'a> GpuModel<'a> {
+             }
+             Ok(fresh)
+         };
+-        // Bytes the new caches of every layer need over the old ones.
++        // Bytes the new caches of every layer need over the old ones, and their total size while both old & new live.
+         let need: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
+             Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| (b.len() / cap * new).saturating_sub(b.len())).sum::<usize>()),
+             _ => None,
+         }).sum();
++        let new_total: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
++            Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| b.len() / cap * new).sum::<usize>()),
++            _ => None,
++        }).sum();
++        // On Windows WDDM (or with STRATA_WDDM_SLACK_MB), allocation silently overcommits into shared RAM instead of
++        // failing with OOM. Shrink the expert cache proactively so `new_total + slack` fits in local VRAM with 0 spill.
++        let wddm_slack = wddm_slack_bytes();
++        if wddm_slack > 0 && need > 0 {
++            if let (Some(cache), Ok((free, _))) = (self.cache.as_mut(), g.mem_info()) {
++                // Keep full `wddm_slack` free after the old buffers drop, and at least 64 MiB free during the dtod copy.
++                let want = (need + wddm_slack).max(new_total + (64 << 20));
++                if free < want {
++                    let short = want - free;
++                    let budget = cache.slot_bytes_total().saturating_sub(short);
++                    if cache.resize(self.m, g, budget)? { g.graph_clear()?; }
++                }
++            }
++        }
+         let mut fresh = match grow(self) {
+             Ok(f) => f,
+             Err(e) if self.cache.is_some() && e.is::<KvNoRoom>() => {
+@@ -2869,13 +2937,78 @@ impl<'a> GpuModel<'a> {
      /// Run up to `TMAX` tokens at positions pos.. in one forward (each weight read once); returns logits per token.
      /// Hidden state t stays in row t of `x` (see `mtp_draft`).
      pub fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
@@ -333,7 +438,7 @@ index d1ac535..bc03955 100644
      }
  
      /// `verify` for greedy speculation: `keep` gets the argmax of every row; returns its row n and that row's argmax.
-@@ -4526,7 +4623,7 @@ impl<'a> GpuModel<'a> {
+@@ -4526,7 +4659,7 @@ impl<'a> GpuModel<'a> {
          let k = self.k;
          // No draft head (an image prompt dropped it, see `prefill_image`): plain steps.
          if self.pos + k + 1 > self.ctx || self.tail().mtp.is_none() {
@@ -342,7 +447,7 @@ index d1ac535..bc03955 100644
              return Ok((vec![t], next, 0));
          }
          let partially_resident = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()));
-@@ -4548,7 +4645,7 @@ impl<'a> GpuModel<'a> {
+@@ -4548,7 +4681,7 @@ impl<'a> GpuModel<'a> {
              let next = if smp.temp <= 0.0 {
                  self.step_greedy(t)?
              } else {
@@ -351,7 +456,7 @@ index d1ac535..bc03955 100644
              };
              return Ok((vec![t], next, 0));
          }
-@@ -4569,12 +4666,7 @@ impl<'a> GpuModel<'a> {
+@@ -4569,12 +4702,7 @@ impl<'a> GpuModel<'a> {
          let (n, next) = if smp.temp <= 0.0 {
              self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
          } else {
@@ -365,7 +470,7 @@ index d1ac535..bc03955 100644
          };
          self.drafts.0 += k_eff;
          self.drafts.1 += n;
-@@ -4620,12 +4712,7 @@ impl<'a> GpuModel<'a> {
+@@ -4620,12 +4748,7 @@ impl<'a> GpuModel<'a> {
                  let (n, next) = if smp.temp <= 0.0 {
                      self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
                  } else {
@@ -379,7 +484,7 @@ index d1ac535..bc03955 100644
                  };
                  self.drafts.0 += m;
                  self.drafts.1 += n;
-@@ -4656,12 +4743,7 @@ impl<'a> GpuModel<'a> {
+@@ -4656,12 +4779,7 @@ impl<'a> GpuModel<'a> {
              let (n, next) = if smp.temp <= 0.0 {
                  self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
              } else {
@@ -393,7 +498,7 @@ index d1ac535..bc03955 100644
              };
              self.drafts.0 += m;
              self.drafts.1 += n;
-@@ -4690,12 +4772,7 @@ impl<'a> GpuModel<'a> {
+@@ -4690,12 +4808,7 @@ impl<'a> GpuModel<'a> {
          let (n, next) = if smp.temp <= 0.0 {
              self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
          } else {
@@ -407,7 +512,7 @@ index d1ac535..bc03955 100644
          };
          self.drafts.0 += m;
          self.drafts.1 += n;
-@@ -4732,7 +4809,7 @@ impl<'a> GpuModel<'a> {
+@@ -4732,7 +4845,7 @@ impl<'a> GpuModel<'a> {
              let next = if smp.temp <= 0.0 {
                  self.step_greedy(t)?
              } else {
@@ -416,7 +521,7 @@ index d1ac535..bc03955 100644
              };
              return Ok((vec![t], next));
          }
-@@ -4744,12 +4821,7 @@ impl<'a> GpuModel<'a> {
+@@ -4744,12 +4857,7 @@ impl<'a> GpuModel<'a> {
          let (n, next) = if smp.temp <= 0.0 {
              self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
          } else {
@@ -430,7 +535,7 @@ index d1ac535..bc03955 100644
          };
          self.drafts.0 += m;
          self.drafts.1 += n;
-@@ -5101,6 +5173,8 @@ impl<'a> GpuModel<'a> {
+@@ -5101,6 +5209,8 @@ impl<'a> GpuModel<'a> {
                                  }
                              } else if nt == 1 {
                                  g.conv_silu(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nn, eps)?;
@@ -439,7 +544,7 @@ index d1ac535..bc03955 100644
                              }
                              if !gate_paired { mv(gate, "h", ne, "z", c.ssm_d_inner)?; }
                              if dense.is_some() {
-@@ -5110,7 +5184,7 @@ impl<'a> GpuModel<'a> {
+@@ -5110,7 +5220,7 @@ impl<'a> GpuModel<'a> {
                              g.gemvq2(beta, alpha, p("h"), ne, p("hq"), b_dst, g_dst, nt)
                          })?;
                      }
@@ -448,7 +553,7 @@ index d1ac535..bc03955 100644
                      let scale = 1.0 / (dk as f32).sqrt();
                      if rows {
                          g.batch(&mut || {
-@@ -5660,7 +5734,7 @@ impl<'a> GpuModel<'a> {
+@@ -5660,7 +5770,7 @@ impl<'a> GpuModel<'a> {
  #[cfg(test)]
  mod tests {
      use super::{
@@ -457,7 +562,7 @@ index d1ac535..bc03955 100644
          split_ends, split_shares, tally, KV_START,
      };
      use crate::gguf::Gguf;
-@@ -5883,6 +5957,16 @@ mod tests {
+@@ -5883,6 +5993,16 @@ mod tests {
          // Partial MoE, EAGLE3 keeps its own threshold.
          assert!(adaptive_pause_after_miss(3, 1, true, true));
          assert!(!adaptive_pause_after_miss(4, 1, true, true));
@@ -474,6 +579,100 @@ index d1ac535..bc03955 100644
      }
  
      #[test]
+@@ -6138,6 +6258,32 @@ mod tests {
+             gm.reset().unwrap();
+         });
+     }
++
++    #[test]
++    fn shortlist_oob_sliding_window_and_prompt_ratio() {
++        use super::update_short_oob;
++        let mut in_set = vec![true; 100];
++        in_set[99] = false; // OOB token (e.g. CJK or rare symbol)
++        // 1. Long 25K code prompt with 30 scattered Unicode/OOB tokens (< 5%): stays enabled.
++        let mut long_code = vec![10u32; 25_000];
++        for i in 0..30 { long_code[i * 800] = 99; }
++        assert!(update_short_oob(&in_set, 0, &long_code).1);
++        // 2. Long CJK prompt (20% OOB > 5%): disables immediately.
++        let mut long_cjk = vec![10u32; 1000];
++        for i in (0..1000).step_by(5) { long_cjk[i] = 99; }
++        assert!(!update_short_oob(&in_set, 0, &long_cjk).1);
++        // 3. 20K code decode with 1 OOB symbol every 200 tokens: never triggers > 4 in 64-tok window.
++        let mut win = 0u64;
++        for step in 0..5000 {
++            let toks = if step % 50 == 0 { [99, 10, 11, 12] } else { [10, 11, 12, 13] };
++            let (nw, keep) = update_short_oob(&in_set, win, &toks);
++            assert!(keep, "scattered symbol at step {step} falsely disabled shortlist");
++            win = nw;
++        }
++        // 4. Model switches to CJK during decode: disables within 5 OOB tokens.
++        let (_, keep) = update_short_oob(&in_set, win, &[99, 99, 99, 99, 99]);
++        assert!(!keep);
++    }
+ }
+ 
+ /// `STRATA_KV_HOST=N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned
+diff --git a/src/host_attn.rs b/src/host_attn.rs
+index 10b9470..449eacd 100644
+--- a/src/host_attn.rs
++++ b/src/host_attn.rs
+@@ -425,15 +425,26 @@ pub unsafe extern "C" fn callback(user: *mut std::ffi::c_void) {
+     run(unsafe { &*(user as *const HostAttn) });
+ }
+ 
+-/// Whether block `il`'s KV cache lives in host RAM (`STRATA_KV_HOST=N`: blocks N and up, `all`: every one).
+-pub fn on_host(il: usize) -> bool {
+-    match std::env::var("STRATA_KV_HOST").ok().as_deref() {
++/// Whether block `il`'s KV cache lives in host RAM (`STRATA_KV_HOST=N`: blocks N and up, `A..B`: half-open range
++/// `[A, B)` e.g. `0..40` to keep an MTP dense head in VRAM, `all`: every layer).
++fn parse_on_host(spec: Option<&str>, il: usize) -> bool {
++    match spec {
+         None | Some("") => false,
+         Some("all") => true,
+-        Some(v) => v.parse::<usize>().is_ok_and(|n| il >= n),
++        Some(v) => if let Some((a, b)) = v.split_once("..") {
++            let lo = if a.is_empty() { 0 } else { match a.parse::<usize>() { Ok(n) => n, Err(_) => return false } };
++            let hi = if b.is_empty() { usize::MAX } else { match b.parse::<usize>() { Ok(n) => n, Err(_) => return false } };
++            il >= lo && il < hi
++        } else {
++            v.parse::<usize>().is_ok_and(|n| il >= n)
++        },
+     }
+ }
+ 
++pub fn on_host(il: usize) -> bool {
++    parse_on_host(std::env::var("STRATA_KV_HOST").ok().as_deref(), il)
++}
++
+ /// The CPU side of the `ha_post`/`ha_wait` mailbox at host address `mb` (u32 words: request at 0, context pointer
+ /// at 4-5, done at 16). Spins while requests come, naps after 2 ms without one.
+ pub fn start_worker(mb: usize) {
+@@ -977,6 +988,25 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn on_host_range_parsing() {
++        assert!(!parse_on_host(None, 0));
++        assert!(!parse_on_host(Some(""), 0));
++        assert!(parse_on_host(Some("all"), 0));
++        assert!(parse_on_host(Some("all"), 40));
++        assert!(!parse_on_host(Some("20"), 19));
++        assert!(parse_on_host(Some("20"), 20));
++        // Half-open range 0..40 keeps main layers on host and blk.40 MTP head in VRAM
++        assert!(parse_on_host(Some("0..40"), 0));
++        assert!(parse_on_host(Some("0..40"), 39));
++        assert!(!parse_on_host(Some("0..40"), 40));
++        assert!(parse_on_host(Some("..40"), 39));
++        assert!(!parse_on_host(Some("..40"), 40));
++        assert!(!parse_on_host(Some("8.."), 7));
++        assert!(parse_on_host(Some("8.."), 8));
++        assert!(!parse_on_host(Some("bad..40"), 0));
++    }
++
+     #[test]
+     #[ignore]
+     fn host_attn_q8_128k_bench() {
 diff --git a/src/ops.rs b/src/ops.rs
 index 045ca1f..6430280 100644
 --- a/src/ops.rs
@@ -721,7 +920,7 @@ index 045ca1f..6430280 100644
 +    }
  }
 diff --git a/src/vulkan/mod.rs b/src/vulkan/mod.rs
-index 47a4c68..2558406 100644
+index 47a4c68..7f9178a 100644
 --- a/src/vulkan/mod.rs
 +++ b/src/vulkan/mod.rs
 @@ -54,8 +54,10 @@ const SPV: &[(&str, &[u8])] = &[
@@ -761,18 +960,33 @@ index 47a4c68..2558406 100644
      /// The device has (and the kernels use) shaderFloat64; without it the `SPV_NOFP64` variants run.
      fp64: bool,
      /// Decode attention never switches to its long-context kernel (attn_decode_gqa): the AMD proprietary driver gives
-@@ -630,8 +638,9 @@ impl Vk {
+@@ -630,8 +638,11 @@ impl Vk {
          let mm_sg = if intel && sg.min_subgroup_size <= 8 { 8 } else { 32 };  // Intel: the smallest size, as llama.cpp
          let delta_sg = if intel && has_sg(16) { 16 } else { 32 };  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
          let delta_nc = if intel { 2 } else { 4 };  // Intel: 128 GRF per lane at SIMD32
-+        let moe_rpw_num = std::env::var("STRATA_VK_MOE_RPW_NUM").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
-         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
+-        let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
 -        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
++        let moe_rpw_num = std::env::var("STRATA_VK_MOE_RPW_NUM").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
++        // Vega (wave64) on AMD's proprietary driver produced NaN in grouped decode attention (attn_decode_gqa);
++        // RDNA2+ wave32 is clean, so only wave64 off-RADV stays pinned to one-head-per-block unless overridden.
++        let gqa1 = rcp_d && wave64 && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
 +        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
          let staging = inner.buffer(STAGING, HOST)?;
          let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
          let mut st = inner.st();
-@@ -1571,7 +1580,7 @@ impl Backend for Vk {
+@@ -1025,7 +1036,10 @@ impl Vk {
+         }
+         // gqa1: the one-head-per-block kernel at every position, the one tested clean on that driver.
+         let gq_min = if self.0.gqa1 { i32::MAX } else { gq_min };
+-        let g = [8, 4, 2, 1].into_iter().find(|&g| (nh / nkv) % g == 0 && g * hd <= 2048).unwrap();
++        // On AMD (rcp_d), cap G * hd <= 1024 (acc[<=32] floats/thread): G=8 at hd=256 (acc[64] + s_part[32])
++        // spills VGPRs on RDNA2 and runs 1.63-1.77x slower than G=4.
++        let g_max = if self.0.rcp_d { 1024 } else { 2048 };
++        let g = [8, 4, 2, 1].into_iter().find(|&g| (nh / nkv) % g == 0 && g * hd <= g_max).unwrap();
+         let args: [&dyn Arg; 15] = [&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &gq_min, &pz, &(nt as u32), &(win as i32), &kvt];
+         // gq_min i32::MAX or 0 fixes the regime, so the dispatch that would exit at once is skipped.
+         let wide = (nt >= 2) as u32;
+@@ -1571,7 +1585,7 @@ impl Backend for Vk {
          };
          let split = self.gemv_split(w.rows, w.cols);
          let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
@@ -781,7 +995,7 @@ index 47a4c68..2558406 100644
      }
      fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
          if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() {
-@@ -1588,7 +1597,24 @@ impl Backend for Vk {
+@@ -1588,7 +1602,24 @@ impl Backend for Vk {
          let split = self.gemv_split(a.rows + b.rows, a.cols);
          let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
          self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
@@ -807,7 +1021,7 @@ index 47a4c68..2558406 100644
      }
      fn supports_gemv_rows(&self) -> bool { true }
      fn gemv_rows(&self, w: &GpuTensor, x: u64, ids: u64, n_rows: usize, y: u64) -> anyhow::Result<()> {
-@@ -1603,7 +1629,7 @@ impl Backend for Vk {
+@@ -1603,7 +1634,7 @@ impl Backend for Vk {
              self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
              self.1.addr()
          };
@@ -816,7 +1030,7 @@ index 47a4c68..2558406 100644
      }
      fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
          self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, k / xg.max(1))
-@@ -1625,6 +1651,15 @@ impl Backend for Vk {
+@@ -1625,6 +1656,15 @@ impl Backend for Vk {
      fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
          self.run("rms_norm", &[self.0.llama, (res != 0) as u32, 0, 0], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64, &0u64])
      }
@@ -832,7 +1046,7 @@ index 47a4c68..2558406 100644
      fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
          self.rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, 0, 0, 0)
      }
-@@ -1648,6 +1683,38 @@ impl Backend for Vk {
+@@ -1648,6 +1688,38 @@ impl Backend for Vk {
          self.run("argmax_rows", &[0, 0], [64, rows, 1], &[&x, &part, &out, &(n as u32)])?;
          self.run("argmax_rows", &[0, 1], [rows, 1, 1], &[&x, &part, &out, &(n as u32)])
      }
@@ -871,7 +1085,7 @@ index 47a4c68..2558406 100644
      fn l2_norm(&self, x: u64, n: usize, per: usize, stride: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
          self.run("l2_norm", &[], [rows, 1, 1], &[&x, &(n as u32), &(per as u32), &(stride as u32), &eps])
      }
-@@ -1921,6 +1988,28 @@ impl Backend for Vk {
+@@ -1921,6 +1993,28 @@ impl Backend for Vk {
      fn hc_mix(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
          self.run("hc_mix", &[], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &(n as u32), &(hc as u32)])
      }
@@ -900,7 +1114,7 @@ index 47a4c68..2558406 100644
      fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
          self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])
      }
-@@ -2009,7 +2098,11 @@ impl Vk {
+@@ -2009,7 +2103,11 @@ impl Vk {
              _ => 17,
          };
          let spec = [&ws[..], &[max_nm]].concat();
@@ -913,7 +1127,7 @@ index 47a4c68..2558406 100644
          let z = if pair.is_some() { 2 } else { 1 };
          self.run("moe_gemv_q", &spec, [rows.div_ceil(8 * rpw), k, z], &[&w, &ids, &xq, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
              &(rows as u32), &nc, &(xg as u32), &(ntok as u32), &(rpw as u32)])
-@@ -2070,5 +2163,238 @@ mod tests {
+@@ -2070,5 +2168,456 @@ mod tests {
          };
          assert_eq!(igpu_heaps(&m), vec![0, 1]);
      }
@@ -1148,6 +1362,224 @@ index 47a4c68..2558406 100644
 +            vk.moe_gemv_nm(ty, rows, cols, w_b.addr(), stride, ids_b.addr(), ids.len(), x_b.addr(), cols, xg, y_got.addr(), None, xq_b.addr(), 4).unwrap();
 +            assert_eq!(read_f32(&vk, &y_got, ids.len() * rows), read_f32(&vk, &y_ref, ids.len() * rows),
 +                "moe_gemv_q mismatch ty={:?} {}x{} xg={}", ty, rows, cols, xg);
++        }
++    }
++
++    #[test]
++    fn vulkan_attn_decode_gqa_matches_g1() {
++        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
++        let mut s = 0x1234_5678_9abc_def0u64;
++        let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
++        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
++        let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
++            let mut out = vec![0f32; n];
++            let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
++            vk.dtoh(b, 0, dst).unwrap();
++            out
++        };
++        let (nh, nkv, hd, ctx) = (16usize, 2usize, 256usize, 4096usize);
++        let scale = 1.0 / (hd as f32).sqrt();
++        // Fill f16 K and V caches for 4096 positions in BOTH VRAM and host-visible GTT memory.
++        let kv_elems = ctx * nkv * hd;
++        let mut k_f16 = vec![0u16; kv_elems];
++        let mut v_f16 = vec![0u16; kv_elems];
++        for x in &mut k_f16 { *x = half::f16::from_f32(((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.6 - 0.3).to_bits(); }
++        for x in &mut v_f16 { *x = half::f16::from_f32(((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.6 - 0.3).to_bits(); }
++        let k_bytes = unsafe { std::slice::from_raw_parts(k_f16.as_ptr().cast::<u8>(), k_f16.len() * 2) };
++        let v_bytes = unsafe { std::slice::from_raw_parts(v_f16.as_ptr().cast::<u8>(), v_f16.len() * 2) };
++        let kc_dev = vk.alloc(k_bytes.len()).unwrap();
++        let vc_dev = vk.alloc(v_bytes.len()).unwrap();
++        let kc_host = vk.alloc_host(k_bytes.len()).unwrap();
++        let vc_host = vk.alloc_host(v_bytes.len()).unwrap();
++        vk.htod(k_bytes, &kc_dev, 0).unwrap();
++        vk.htod(v_bytes, &vc_dev, 0).unwrap();
++        vk.htod(k_bytes, &kc_host, 0).unwrap();
++        vk.htod(v_bytes, &vc_host, 0).unwrap();
++
++        // QSA sparse cell list: 4 rows x (1 + 2048) ints selecting 512 scattered 4-token blocks across 0..4096.
++        let sst = 2056usize;
++        let mut sel_data = vec![0i32; 4 * sst];
++        for r in 0..4 {
++            sel_data[r * sst] = 2048;
++            for b in 0..512 {
++                let blk = ((b * 7 + r * 13) % 1024) as i32;
++                for m in 0..4 { sel_data[r * sst + 1 + 4 * b + m] = 4 * blk + m as i32; }
++            }
++        }
++        let sel_b = vk.alloc(sel_data.len() * 4).unwrap();
++        vk.htod(unsafe { std::slice::from_raw_parts(sel_data.as_ptr().cast::<u8>(), sel_data.len() * 4) }, &sel_b, 0).unwrap();
++
++        let part = vk.alloc(4 * nh * ATT_SPLITS * (hd + 2) * 4).unwrap();
++        let out_g1 = vk.alloc(4 * nh * hd * 4).unwrap();
++        let out_g8 = vk.alloc(4 * nh * hd * 4).unwrap();
++
++        for (label, kc, vc, sel_addr, nt) in [
++            ("vram_dense_nt1", &kc_dev, &vc_dev, 0u64, 1usize),
++            ("host_dense_nt1", &kc_host, &vc_host, 0u64, 1usize),
++            ("host_qsa_nt4",   &kc_host, &vc_host, sel_b.addr(), 4usize),
++            ("vram_qsa_nt4",   &kc_dev,  &vc_dev,  sel_b.addr(), 4usize),
++        ] {
++            let q_vals: Vec<f32> = (0..nt * nh * hd).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.6 - 0.3).collect();
++            let q_b = vk.alloc(q_vals.len() * 4).unwrap();
++            vk.htod(to_bytes(&q_vals), &q_b, 0).unwrap();
++            let steps: Vec<i32> = (0..nt).flat_map(|t| [(ctx - nt + t) as i32, 0]).collect();
++            let step_b = vk.alloc(steps.len() * 4).unwrap();
++            vk.htod(unsafe { std::slice::from_raw_parts(steps.as_ptr().cast::<u8>(), steps.len() * 4) }, &step_b, 0).unwrap();
++
++            // G = 1 reference (gq_min = i32::MAX) vs G = 8 grouped (gq_min = 0)
++            vk.attn(q_b.addr(), kc.addr(), vc.addr(), 0, out_g1.addr(), part.addr(), step_b.addr(), nh, nkv, hd, scale, i32::MAX, nt, 0, sel_addr, sst, 0, 0, 0, ATT_SPLITS).unwrap();
++            vk.attn(q_b.addr(), kc.addr(), vc.addr(), 0, out_g8.addr(), part.addr(), step_b.addr(), nh, nkv, hd, scale, 0, nt, 0, sel_addr, sst, 0, 0, 0, ATT_SPLITS).unwrap();
++            let r1 = read_f32(&vk, &out_g1, nt * nh * hd);
++            let r8 = read_f32(&vk, &out_g8, nt * nh * hd);
++            let mut max_diff = 0f32;
++            for (i, (&a, &b)) in r1.iter().zip(&r8).enumerate() {
++                assert!(a.is_finite() && b.is_finite(), "{label}: non-finite at {i}: g1={a} g8={b}");
++                max_diff = max_diff.max((a - b).abs());
++            }
++            assert!(max_diff < 1e-4, "{label}: G=8 vs G=1 max_diff={max_diff}");
++        }
++    }
++
++    #[test]
++    #[ignore]
++    fn vulkan_attn_decode_bench() {
++        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
++        let (nh, nkv, hd, ctx) = (16usize, 2usize, 256usize, 50_000usize);
++        let scale = 1.0 / (hd as f32).sqrt();
++        let per = (hd / 32) as u32;
++        let kv_bytes = vk.kv_words(ctx * nkv * hd, hd) * 2;
++        let kc_dev = vk.alloc(kv_bytes).unwrap();
++        let vc_dev = vk.alloc(kv_bytes).unwrap();
++        let kc_host = vk.alloc_host(kv_bytes).unwrap();
++        let vc_host = vk.alloc_host(kv_bytes).unwrap();
++        // Fill valid non-zero q4/f16 bytes so scales/values are realistic
++        let mut raw = vec![0x34u8; kv_bytes];
++        for i in (0..kv_bytes).step_by(2) { raw[i] = 0x00; raw[i + 1] = 0x38; } // ~0.5 in f16
++        vk.htod(&raw, &kc_dev, 0).unwrap();
++        vk.htod(&raw, &vc_dev, 0).unwrap();
++        vk.htod(&raw, &kc_host, 0).unwrap();
++        vk.htod(&raw, &vc_host, 0).unwrap();
++
++        let sst = 2056usize;
++        let mut sel_data = vec![0i32; 4 * sst];
++        for r in 0..4 {
++            sel_data[r * sst] = 2048;
++            for b in 0..512 {
++                let blk = ((b * 23 + r * 7) % (ctx / 4)) as i32;
++                for m in 0..4 { sel_data[r * sst + 1 + 4 * b + m] = 4 * blk + m as i32; }
++            }
++        }
++        let sel_b = vk.alloc(sel_data.len() * 4).unwrap();
++        vk.htod(unsafe { std::slice::from_raw_parts(sel_data.as_ptr().cast::<u8>(), sel_data.len() * 4) }, &sel_b, 0).unwrap();
++
++        let max_splits = 64usize;
++        let part = vk.alloc(4 * nh * max_splits * (hd + 2) * 4).unwrap();
++        let out = vk.alloc(4 * nh * hd * 4).unwrap();
++        let q_b = vk.alloc(4 * nh * hd * 4).unwrap();
++        let q_vals = vec![0.1f32; 4 * nh * hd];
++        vk.htod(unsafe { std::slice::from_raw_parts(q_vals.as_ptr().cast::<u8>(), q_vals.len() * 4) }, &q_b, 0).unwrap();
++
++        for (case_name, kc, vc, sel_addr, pos, nt) in [
++            ("blk40_25k_HOST_nt1", &kc_host, &vc_host, 0u64, 25_000usize, 1usize),
++            ("blk40_25k_VRAM_nt1", &kc_dev,  &vc_dev,  0u64, 25_000usize, 1usize),
++            ("blk40_50k_HOST_nt1", &kc_host, &vc_host, 0u64, 49_999usize, 1usize),
++            ("blk40_50k_VRAM_nt1", &kc_dev,  &vc_dev,  0u64, 49_999usize, 1usize),
++            ("qsa_2k_HOST_nt4",    &kc_host, &vc_host, sel_b.addr(), 49_999usize, 4usize),
++            ("qsa_2k_VRAM_nt4",    &kc_dev,  &vc_dev,  sel_b.addr(), 49_999usize, 4usize),
++        ] {
++            let steps: Vec<i32> = (0..nt).flat_map(|t| [(pos - nt + 1 + t) as i32, 0]).collect();
++            let step_b = vk.alloc(steps.len() * 4).unwrap();
++            vk.htod(unsafe { std::slice::from_raw_parts(steps.as_ptr().cast::<u8>(), steps.len() * 4) }, &step_b, 0).unwrap();
++            eprintln!("=== {case_name} (kv_mode={}) ===", vk.0.kv_k_mode);
++            for &(g, splits) in &[(1usize, 16usize), (1, 32), (2, 16), (2, 32), (2, 64), (4, 16), (4, 32), (4, 64), (8, 32), (8, 64)] {
++                let pz = (nh * splits * (hd + 2)) as u32;
++                let gqa_flag = 1u32;
++                let gq_min = 0i32;
++                let wide = (nt >= 2) as u32;
++                let args: [&dyn Arg; 15] = [&q_b.addr(), &kc.addr(), &vc.addr(), &part.addr(), &step_b.addr(), &sel_addr, &(sst as u32),
++                    &(nh as u32), &(nkv as u32), &scale, &gq_min, &pz, &(nt as u32), &0i32, &0u64];
++                let grid = [nh / g * nt, splits, 1];
++                // Warmup
++                for _ in 0..5 {
++                    vk.run("attn_decode", &[0, per, g as u32, gqa_flag, wide], grid, &args).unwrap();
++                    vk.run("attn_merge", &[], [nh, 1, nt], &[&part.addr(), &0u64, &out.addr(), &step_b.addr(), &(hd as u32), &(splits as u32), &(splits as u32), &gq_min, &0u64, &0u64]).unwrap();
++                }
++                vk.sync().unwrap();
++                let iters = 40;
++                let t0 = std::time::Instant::now();
++                for _ in 0..iters {
++                    vk.run("attn_decode", &[0, per, g as u32, gqa_flag, wide], grid, &args).unwrap();
++                    vk.run("attn_merge", &[], [nh, 1, nt], &[&part.addr(), &0u64, &out.addr(), &step_b.addr(), &(hd as u32), &(splits as u32), &(splits as u32), &gq_min, &0u64, &0u64]).unwrap();
++                }
++                vk.sync().unwrap();
++                let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
++                eprintln!("  G={g} splits={splits:2} (grid={:4}): {:7.1} us", grid[0] * grid[1], us);
++            }
++        }
++    }
++
++    #[test]
++    fn vulkan_qsa_select_bit_exact() {
++        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
++        let mut s = 0x9e37_79b9_7f4a_7c15u64;
++        let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
++        let top = 512usize;
++        let sst = 4 * top + 8;
++        for &(pos, rows, tie_heavy) in &[(2048usize, 4usize, false), (25_000, 4, false), (50_000, 4, true)] {
++            let nbs = (pos + rows + 4) / 4;
++            let mut scores = vec![0f32; rows * nbs];
++            for r in 0..rows {
++                for b in 0..nbs {
++                    let u = next();
++                    scores[r * nbs + b] = if tie_heavy {
++                        // Heavy ties + zeros + realistic positive score range [0, 32]
++                        match u & 7 { 0 => 0.0, 1 | 2 => 3.5, 3 => 7.25, _ => ((u >> 40) as f32 / (1u64 << 24) as f32) * 32.0 }
++                    } else {
++                        ((u >> 40) as f32 / (1u64 << 24) as f32) * 20.0
++                    };
++                }
++            }
++            let score_b = vk.alloc(scores.len() * 4).unwrap();
++            vk.htod(unsafe { std::slice::from_raw_parts(scores.as_ptr().cast::<u8>(), scores.len() * 4) }, &score_b, 0).unwrap();
++            let sel_b = vk.alloc(rows * sst * 4).unwrap();
++            let step_v = [pos as i32, 0];
++            let step_b = vk.alloc(8).unwrap();
++            vk.htod(unsafe { std::slice::from_raw_parts(step_v.as_ptr().cast::<u8>(), 8) }, &step_b, 0).unwrap();
++
++            // Warmup & time
++            for _ in 0..5 {
++                vk.run("qsa_select", &[], [rows, 1, 1], &[&score_b.addr(), &sel_b.addr(), &0u64, &step_b.addr(), &0i32, &(nbs as u32), &(top as u32), &(sst as u32), &0u32]).unwrap();
++            }
++            vk.sync().unwrap();
++            let t0 = std::time::Instant::now();
++            for _ in 0..50 {
++                vk.run("qsa_select", &[], [rows, 1, 1], &[&score_b.addr(), &sel_b.addr(), &0u64, &step_b.addr(), &0i32, &(nbs as u32), &(top as u32), &(sst as u32), &0u32]).unwrap();
++            }
++            vk.sync().unwrap();
++            let us = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
++            eprintln!("qsa_select pos={pos} rows={rows} tie={tie_heavy}: {us:.1} us");
++
++            let mut got = vec![0i32; rows * sst];
++            vk.dtoh(&sel_b, 0, unsafe { std::slice::from_raw_parts_mut(got.as_mut_ptr().cast::<u8>(), got.len() * 4) }).unwrap();
++            for r in 0..rows {
++                let rp = pos + r;
++                let nb = (rp + 1) / 4;
++                let row = &got[r * sst..(r + 1) * sst];
++                if nb <= top {
++                    assert_eq!(row[0], -1, "dense row must write -1");
++                    continue;
++                }
++                // Exact CPU oracle: top `top` blocks by f32 bits descending, ties to lower block index, emitted in block order + tail positions.
++                let mut idx: Vec<usize> = (0..nb).collect();
++                idx.sort_by(|&a, &b| scores[r * nbs + b].to_bits().cmp(&scores[r * nbs + a].to_bits()).then(a.cmp(&b)));
++                idx.truncate(top);
++                idx.sort_unstable();
++                let mut exp = Vec::with_capacity(1 + 4 * top + 4);
++                exp.push((4 * top + rp + 1 - 4 * nb) as i32);
++                for b in idx { for m in 0..4 { exp.push((4 * b + m) as i32); } }
++                for q in 4 * nb..=rp { exp.push(q as i32); }
++                assert_eq!(&row[..exp.len()], &exp[..], "qsa_select mismatch pos={pos} r={r} tie={tie_heavy}");
++            }
 +        }
 +    }
  }
@@ -1528,6 +1960,54 @@ index 159789a..557168e 100644
          uint slot_reg[MAX_NM];
          uint t_reg[MAX_NM];
          [[unroll]] for (uint u = 0; u < MAX_NM; u++) {
+diff --git a/src/vulkan/shaders/qsa_select.comp b/src/vulkan/shaders/qsa_select.comp
+index 217d279..1eeeeb9 100644
+--- a/src/vulkan/shaders/qsa_select.comp
++++ b/src/vulkan/shaders/qsa_select.comp
+@@ -4,7 +4,7 @@ layout(local_size_x = 1024) in;
+ // QSA block selection, as qsa_select in kernels.cu (see there): workgroup r keeps the top `top` blocks of row r by
+ // score (ties to the lower block), in block order, as a cell list (mw = 0) or a block mask (mw > 0).
+ layout(push_constant) uniform P { F32 score; I32 sel; U32 mask; I32 step; int r0; uint nbs; uint top; uint sst; uint mw; } p;
+-shared uint hist[256], sthr, skk;
++shared uint hist[8 * 256], sthr, skk;
+ shared uint ws[32];
+ 
+ // Exclusive prefix sum over the workgroup; tot gets the total.
+@@ -27,19 +27,28 @@ void main() {
+         else if (tid == 0) p.sel.v[so] = -1;
+         return;
+     }
++    uint bank = (WARP & 7u) * 256u;
+     uint thr = 0, hi = 0, kk = p.top;
+     for (int sh = 24; sh >= 0; sh -= 8) {
+-        for (uint i = tid; i < 256; i += n) hist[i] = 0;
++        for (uint i = tid; i < 8u * 256u; i += n) hist[i] = 0u;
+         barrier();
+         for (uint i = tid; i < nb; i += n) {
+             uint u = floatBitsToUint(p.score.v[uo + i]);
+-            if ((u & hi) == thr) atomicAdd(hist[(u >> sh) & 255], 1);
++            if ((u & hi) == thr) atomicAdd(hist[bank + ((u >> sh) & 255u)], 1u);
+         }
+         barrier();
+-        if (tid == 0) {
+-            uint bin = 255;
+-            for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
+-            sthr = thr | bin << sh; skk = kk;
++        uint c = 0u;
++        if (tid < 256u) {
++            uint bin = 255u - tid;
++            c = hist[bin] + hist[256u + bin] + hist[512u + bin] + hist[768u + bin]
++              + hist[1024u + bin] + hist[1280u + bin] + hist[1536u + bin] + hist[1792u + bin];
++        }
++        uint tot;
++        uint excl = block_scan(c, tot);
++        if (tid < 256u && ((excl < kk && excl + c >= kk) || (tid == 255u && excl + c < kk))) {
++            uint bin = 255u - tid;
++            sthr = thr | (bin << sh);
++            skk = kk - excl;
+         }
+         barrier();
+         thr = sthr; kk = skk; hi |= 255u << sh;
 diff --git a/src/vulkan/shaders/topk_rows.comp b/src/vulkan/shaders/topk_rows.comp
 new file mode 100644
 index 0000000..8123819

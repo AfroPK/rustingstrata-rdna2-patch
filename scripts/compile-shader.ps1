@@ -13,7 +13,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$srcNames = @("topk_rows", "moe_combine", "moe_route")
+$srcNames   = @("topk_rows", "gemv_q", "moe_gemv_q", "qsa_select", "hc_write_norm", "hc_mix_q")
+$nofp64List = @("hc_write_norm", "hc_mix_q")
 $incDir   = Join-Path $RustingStrataDir "src\vulkan\shaders"
 
 if (-not (Test-Path (Join-Path $incDir "common.glsl"))) {
@@ -44,4 +45,23 @@ foreach ($name in $srcNames) {
   }
   if ($LASTEXITCODE -ne 0) { throw "SPIR-V compilation failed for $name" }
   Get-Item $outSpv | Select-Object Name, Length, LastWriteTime
+
+  if ($nofp64List -contains $name) {
+    $outNoFp64 = Join-Path $repoRoot "shaders\${name}_nofp64.spv"
+    if ($glslc) {
+      & $glslc.Source --target-env=vulkan1.3 -O -DNO_FP64 "-I$incDir" -o $outNoFp64 $srcComp
+    } else {
+      $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "${name}_nofp64_glslang.comp")
+      $src = Get-Content -Raw $srcComp
+      $src = $src -replace "(?m)^(#version\s+\d+\r?\n)", "`$1#extension GL_GOOGLE_include_directive : require`n#define NO_FP64 1`n"
+      [System.IO.File]::WriteAllText($tmp, $src, (New-Object System.Text.UTF8Encoding($false)))
+      try {
+        & $glslang.Source -V --target-env vulkan1.3 "-I$incDir" -o $outNoFp64 $tmp
+      } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $tmp
+      }
+    }
+    if ($LASTEXITCODE -ne 0) { throw "SPIR-V NO_FP64 compilation failed for $name" }
+    Get-Item $outNoFp64 | Select-Object Name, Length, LastWriteTime
+  }
 }

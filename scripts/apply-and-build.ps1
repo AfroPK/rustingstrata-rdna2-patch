@@ -9,7 +9,7 @@
   Verified upstream RustingStrata v1.8.4 commit SHA tested on RX 6750 XT (1430b05). Pass -Latest to test against origin/main.
 
 .PARAMETER SkipTest
-  Skip the live RX GPU hardware unit tests (`vulkan_topk_rows_matches_cpu`, `vulkan_hc_fusions_bit_exact`, `vulkan_moe_gemv_q_bit_exact`).
+  Skip the live RX GPU hardware unit tests (`vulkan_topk_rows_matches_cpu`, `vulkan_hc_fusions_bit_exact`, `vulkan_moe_gemv_q_bit_exact`, `vulkan_attn_decode_gqa_matches_g1`, `vulkan_qsa_select_bit_exact`).
 
 .EXAMPLE
   .\scripts\apply-and-build.ps1
@@ -40,7 +40,8 @@ $spvFiles    = @(
   "hc_mix_q.spv",
   "hc_mix_q_nofp64.spv",
   "gemv_q.spv",
-  "moe_gemv_q.spv"
+  "moe_gemv_q.spv",
+  "qsa_select.spv"
 )
 if (-not (Test-Path $patchFile)) { throw "Missing artifact: $patchFile" }
 foreach ($spv in $spvFiles) {
@@ -92,9 +93,13 @@ try {
   $env:RUSTFLAGS = "-C target-cpu=native"
 
   if (-not $SkipTest) {
-    Write-Host "[4/5] Running unit & live Vulkan GPU tests (chat, spv_smem, topk_rows, hc_fusions, moe_gemv_q)..." -ForegroundColor Cyan
+    Write-Host "[4/5] Running unit & live Vulkan GPU tests (chat, spv_smem, topk_rows, hc_fusions, moe_gemv_q, attn_decode_gqa, qsa_select)..." -ForegroundColor Cyan
     & cargo test --lib chat
     if ($LASTEXITCODE -ne 0) { throw "chat unit tests failed" }
+    & cargo test --lib shortlist_oob_sliding_window_and_prompt_ratio
+    if ($LASTEXITCODE -ne 0) { throw "shortlist OOB unit test failed" }
+    & cargo test --lib on_host_range_parsing
+    if ($LASTEXITCODE -ne 0) { throw "host_attn range unit test failed" }
     & cargo test --lib spv_smem
     if ($LASTEXITCODE -ne 0) { throw "SPIR-V shared-memory check failed" }
     & cargo test --lib vulkan_topk_rows_matches_cpu -- --nocapture
@@ -103,6 +108,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "GPU HC fusions bit-exact test failed" }
     & cargo test --lib vulkan_moe_gemv_q_bit_exact -- --nocapture
     if ($LASTEXITCODE -ne 0) { throw "GPU moe_gemv_q bit-exact test failed" }
+    & cargo test --lib vulkan_attn_decode_gqa_matches_g1 -- --nocapture
+    if ($LASTEXITCODE -ne 0) { throw "GPU attn_decode_gqa unit test failed" }
+    & cargo test --lib vulkan_qsa_select_bit_exact -- --nocapture
+    if ($LASTEXITCODE -ne 0) { throw "GPU qsa_select bit-exact test failed" }
   } else {
     Write-Host "[4/5] Skipping GPU unit test (-SkipTest)." -ForegroundColor Yellow
   }

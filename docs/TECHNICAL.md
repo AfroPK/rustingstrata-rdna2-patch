@@ -99,19 +99,43 @@ Root cause isolated via 6-way bisect (forcing `--mtp 0` through `moe_combine.com
 
 ---
 
+## 7. Deep-Context (25K–128K) Optimizations: Wave32 `G=4` GQA, 8-Banked `qsa_select.spv`, Rolling Shortlist OOB, & All-VRAM 128K `q4` KV
+
+Profiling live 25K–55K coding sessions exposed 4 deep-context bottlenecks on AMD RDNA2 (`RX 6750 XT`):
+
+1. **Vega `gqa1` workaround + `G=8` VGPR spill (`src/vulkan/mod.rs`):**
+   - Upstream forced `gqa1 = true` (`G=1`, 8× redundant KV reads) on ALL non-RADV AMD drivers due to an old Vega wave64 NaN bug. Narrowing `gqa1` to `rcp_d && wave64 && drv.driver_id != MESA_RADV` unlocks grouped decode attention (`attn_decode_gqa`) on RDNA2/3/4 wave32.
+   - Live microbenchmarks (`vulkan_attn_decode_bench`) showed `G=8` at `hd=256` (`acc[64] + s_part[32]`) spills VGPRs on RDNA2 and runs **`1.63–1.77×` slower than `G=4`**. Capping AMD `g_max = 1024` selects **`G=4`** for `hd=256` while preserving `G=8` for `hd<=128`.
+   - Combined with moving 128K `q4` KV (`720 MiB`) into VRAM (`STRATA_KV_HOST` unset), live RX 6750 XT `q4` attention drops **`4.2–5.1×`**:
+     - `blk.40` (dense MTP head) @ 25K (`nt=1`): `1,115.9 µs` (Host `G=1`) → `441.7 µs` (VRAM `G=8`) → **`262.1 µs` (VRAM `G=4`)**
+     - `blk.40` @ 50K (`nt=1`): `2,260.6 µs` (Host `G=1`) → `841.0 µs` (VRAM `G=8`) → **`474.6 µs` (VRAM `G=4`)**
+     - 10 QSA sparse layers (`nt=4`, 2,048 scattered cells): `533.0 µs` (Host `G=1`) → `169.8 µs` (VRAM `G=8`) → **`104.2 µs` (VRAM `G=4`)**
+   - Verified with `vulkan_attn_decode_gqa_matches_g1` (max diff `< 1e-4` vs `G=1`, 0 NaNs).
+2. **8-banked parallel-scan `qsa_select.spv` (`src/vulkan/shaders/qsa_select.comp`):**
+   - Replaced `shared uint hist[256]` (single-bank `atomicAdd` contention + serial thread-0 256-bin walk) with an **8-banked LDS histogram** (`hist[8 * 256]`, indexed by `WARP & 7`) and parallel 256-bin `block_scan` threshold selection.
+   - Cuts `qsa_select` **`2.9–6.3×`** (`62.1 → 7.0–9.8 µs` @ 2K, `59.5 → 12.5 µs` @ 25K, `57.2 → 19.9 µs` @ 50K tie-heavy; 100% bit-exact via `vulkan_qsa_select_bit_exact`).
+3. **Rolling-window & 5% prompt-ratio shortlist OOB check (`src/gpu_model.rs`):**
+   - Upstream's cumulative `short_oob > 4` permanently shut off the MTP vocab shortlist whenever a 25K–128K code prompt contained ≥5 Unicode arrows/checkmarks/box-drawing characters, forcing `MTP lm_head` to scan all `248,320` rows (`1,719 µs` vs `953 µs`, `-44.5%`).
+   - `update_short_oob` requires `oob > 4 && oob > 5%` for long prompts (`len > 64`) and tracks a 64-token sliding bitmask (`Cell<u64>`) during decode (still disables immediately on CJK/non-Latin, verified via `shortlist_oob_sliding_window_and_prompt_ratio`).
+4. **WDDM-safe `kv_resize` & half-open `STRATA_KV_HOST=A..B` (`src/gpu_model.rs`, `src/host_attn.rs`):**
+   - Proactively shrinks `ExpertCache` before growing VRAM KV under `STRATA_KV_GROW_MOE=1` on Windows WDDM so `new_total + slack` fits with `0 MiB` spill, and adds half-open range syntax (`STRATA_KV_HOST=0..40`) for 8 GB cards that want to keep `blk.40` in VRAM while offloading main KV layers.
+
+---
+
 ## Environment Variable Reference
 
 | Variable | Value on RX 6750 XT | Added by This Patch? | Effect |
 |---|---|---|---|
 | `STRATA_NO_GPU_TOPK` | *(unset = ON; `1` = OFF)* | **Yes** | A/B toggle for Vulkan GPU `topk_rows.spv` (on by default when `can_use_topk(32)` holds) |
-| `STRATA_WDDM_SLACK_MB` | `512` *(default `64` Win / `0` Linux)* | **Yes** | MiB reserved above `lazy_scratch` when `--vram-margin` is omitted (`512` prevents silent WDDM PCIe VRAM spill on Windows) |
+| `STRATA_WDDM_SLACK_MB` | `512` *(default `64` Win / `0` Linux)* | **Yes** | MiB reserved above `lazy_scratch` when `--vram-margin` is omitted (`512` keeps `NonLocal=64.5 MiB` = 0 MiB spill; `256` spilled `263 MiB`!) |
 | `STRATA_MTP_ADAPT_THRESH` | `7,5` *(default `11,11`)* | **Yes** | Graded partial-MoE MTP depth (`>=7 -> k`, `>=5 -> 2`, `<5 -> 1`) |
+| `STRATA_MTP_SHORT_MAX` | `96000` *(Qwen4 248K)* | **Yes** | Lossless English/code MTP shortlist cap (`-36.8%` `MTP lm_head`, rolling-window OOB fallback) |
+| `STRATA_VK_MOE_RPW_NUM` | `8192` *(default)* | **Yes** | Multi-token `moe_gemv_q` rows-per-workgroup numerator (`rpw = num / cols`) |
 | `STRATA_VK_DP4` | `0` | Upstream | **+28% decode** on RDNA2 (float GEMM beats int8 DP4a on `gfx1031`) |
-| `STRATA_KV_HOST` | `all` | Upstream | Moves sparse/hybrid KV cache to host GTT RAM (+650 GPU experts; **sparse/hybrid models only**) |
+| `STRATA_KV_HOST` | *(unset for 12 GB deep-ctx; `all` or `0..40` on 8 GB / <16K)* | Upstream (+`A..B` range) | All-VRAM 128K `q4` KV + wave32 `G=4` beats `STRATA_KV_HOST=all` by **-18 to -25% ms/step** at 25K–55K+ and **+45.6% 114K prefill** (`148 → 215.7 pp/s`)! |
 | `STRATA_VK_NO_COOP` | `1` | Upstream | Disables slower cooperative-matrix fallback on RDNA2 |
 | `STRATA_VK_NO_TQ` | `1` | Upstream | Avoids Windows AMD transfer-queue sync stalls |
 | `STRATA_VK_NO_COND` | `1` | Upstream | Skips 40×/step conditional rendering overhead on NVMe/resident experts |
 | `STRATA_VK_PRIORITY` | `high` | Upstream | High Vulkan compute queue priority |
 | `STRATA_NO_PAGEOUT` | `1` | Upstream | Stops Windows working-set trimming of host expert pages |
 | `STRATA_MOE_PREFETCH` | `1` | Upstream | Prefetches next layer's experts into RDNA2's 96 MB Infinity Cache |
-| `STRATA_HA_NO_STAGE` | `1` | Upstream | Frees 144 MiB KV prefill staging (+66 GPU experts; slightly slower 114K cold prefill) |
